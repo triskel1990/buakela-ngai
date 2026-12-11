@@ -70,8 +70,12 @@ class Relay:
 
     def serve_forever(self):
         while True:
-            conn, _ = self.srv.accept()
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                conn, _ = self.srv.accept()
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:  # connexion coupée pendant l'accueil : on ignore, le serveur continue
+                time.sleep(0.05)
+                continue
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def start(self):
@@ -578,6 +582,9 @@ if __name__ == "__main__":
     if "--server" in sys.argv:
         port = next((int(a) for a in sys.argv[1:] if a.isdigit()), PORT)  # ordre des options libre
         log = _server_log()
+        sys.excepthook = lambda *e: log("ERREUR :", "".join(__import__("traceback").format_exception(*e)))
+        threading.excepthook = lambda a: log("ERREUR (thread) :", "".join(
+            __import__("traceback").format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
         r = Relay(port, "127.0.0.1")  # échoue si un serveur tourne déjà : une seule instance
         log(f"Relais en écoute sur le port {r.port}")
         if "--no-tunnel" not in sys.argv:

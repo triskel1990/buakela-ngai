@@ -20,6 +20,7 @@ RETRY_MS = 3000
 RETRY_SEND_MS = 10000
 MAX_RETRIES = 50
 UPDATE_EVERY_MS = 6 * 3600 * 1000
+SERVER_WATCH_MS = 30000  # PC serveur : relance le serveur s'il s'est arrêté
 UPDATE_WAIT_MS = 30000  # une mise à jour attend la fin des transferts en cours
 FONT = "Segoe UI"
 PALETTE = ["#7B6CFF", "#5B8CFF", "#2FBF71", "#E0A030", "#D9534F", "#2F9BC9", "#C86BFA"]
@@ -266,6 +267,7 @@ class App:
         root.after(50, self.pump)
         root.after(2000, self.check_update)
         root.after(REPUBLISH_EVERY * 1000, self.recheck_host)
+        root.after(SERVER_WATCH_MS, self.watch_server)
 
     # -- construction de la fenêtre
     def build(self):
@@ -354,6 +356,12 @@ class App:
                 start_background_server()
         except OSError as e:
             messagebox.showerror(APP, f"Impossible de lancer le serveur : {e}")
+
+    def watch_server(self):
+        if self.cfg.get("host"):
+            threading.Thread(target=lambda: None if server_running() else start_background_server(),
+                             daemon=True).start()
+        self.root.after(SERVER_WATCH_MS, self.watch_server)
 
     @staticmethod
     def host_target():
