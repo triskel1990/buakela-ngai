@@ -51,7 +51,7 @@ class Outgoing(val to: String, val name: String, val size: Long, val open: () ->
 
 /** Connexion au serveur. [onEvent] est appelé depuis des threads réseau, avec les mêmes messages que le client Python
  *  (welcome, users, chat, chat_gone, profile, offer, decline, gone, progress, disconnected). */
-class Client(val host: String, val port: Int, nick: String, private val onEvent: (JSONObject) -> Unit) {
+class Client(val host: String, val port: Int, nick: String, private val dev: String = "", private val onEvent: (JSONObject) -> Unit) {
     private val sock = Socket()
     private val out: OutputStream
     private val wlock = Any()
@@ -68,7 +68,7 @@ class Client(val host: String, val port: Int, nick: String, private val onEvent:
         sock.tcpNoDelay = true
         sock.keepAlive = true
         out = sock.getOutputStream()
-        send(JSONObject().put("t", "hello").put("nick", nick))
+        send(JSONObject().put("t", "hello").put("nick", nick).apply { if (ID_RE.matches(dev)) put("dev", dev) })
         Thread({ reader() }, "buakela-lecteur").apply { isDaemon = true }.start()
         Thread({ keepalive() }, "buakela-battement").apply { isDaemon = true }.start()
     }

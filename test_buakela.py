@@ -42,6 +42,23 @@ dup.close()
 wait(qb, lambda m: m["t"] == "users" and m["list"] == ["Alice", "Bob"])
 print("liste des connectés + pseudo en double : OK")
 
+# reconnexion du même appareil alors que l'ancienne liaison n'est pas encore morte : pas de « (2) »
+qp1, qp2 = queue.Queue(), queue.Queue()
+dev = "e" * 32
+p1 = Client("127.0.0.1", relay.port, "Phone", qp1.put, dev)
+wait(qb, lambda m: m["t"] == "users" and "Phone" in m["list"])
+p2 = Client("127.0.0.1", relay.port, "Phone", qp2.put, dev)
+assert wait(qp2, lambda m: m["t"] == "welcome")["nick"] == "Phone"
+wait(qp1, lambda m: m["t"] == "disconnected", 10)  # l'ancienne liaison est fermée par le serveur
+time.sleep(0.5)
+assert sorted(relay.users) == ["Alice", "Bob", "Phone"], relay.users
+p3 = Client("127.0.0.1", relay.port, "Phone", lambda m: None, "f" * 32)  # autre appareil, même pseudo
+time.sleep(0.5)
+assert "Phone (2)" in relay.users and relay.users["Phone"][0] is not None
+p3.close(); p2.close()
+wait(qb, lambda m: m["t"] == "users" and "Phone" not in m["list"] and "Phone (2)" not in m["list"])
+print("reconnexion du même appareil : reprend sa place, pas de doublon : OK")
+
 # messagerie : aller, retour, destinataire absent
 a.chat("Bob", "salut Bob 👋")
 m = wait(qb, lambda m: m["t"] == "chat")

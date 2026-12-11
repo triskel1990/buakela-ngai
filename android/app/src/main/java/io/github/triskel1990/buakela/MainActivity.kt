@@ -128,6 +128,7 @@ class MainActivity : Activity() {
         Hub.askOffer = { askOffer(it) }
         Hub.visibleChat = chatWith
         chatWith?.let { Hub.markSeen(it) }
+        Hub.checkUpdateSoon()
         Hub.offers.values.toList().forEach { askOffer(it) } // propositions arrivées pendant que l'app était cachée
         render()
     }

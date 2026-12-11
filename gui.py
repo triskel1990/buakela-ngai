@@ -448,7 +448,10 @@ class App:
                 host, port = lookup_address()
             else:
                 host, port = parse_addr(self.cfg["server"])
-            self.client = Client(host, port, self.cfg["nick"], self.q.put)
+            if not ID_RE.fullmatch(self.cfg.get("dev", "")):  # identifiant secret de cet appareil (reconnexion = même personne)
+                self.cfg["dev"] = uuid.uuid4().hex
+                self.save_config()
+            self.client = Client(host, port, self.cfg["nick"], self.q.put, self.cfg["dev"])
             self.target = (host, port)
             self.set_status("Connecté" + (f" ({note})" if note else ""), "ok")
         except (OSError, ValueError) as e:

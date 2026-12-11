@@ -142,6 +142,7 @@ class Relay:
         self.offers = {}      # id -> (expéditeur, destinataire)
         self.waiting = {}     # id -> (rôle, socket, Event)
         self.avatars = {}     # pseudo -> photo de profil (PNG base64)
+        self.devs = {}        # pseudo -> identifiant secret de l'appareil (reconnexion = même personne)
         self.conns = 0        # connexions ouvertes
 
     def serve_forever(self):
@@ -220,13 +221,27 @@ class Relay:
 
     def _control(self, conn, hello):
         base = clean_text(hello.get("nick", ""), 32) or "anonyme"
+        dev = hello.get("dev")
+        dev = dev if isinstance(dev, str) and ID_RE.fullmatch(dev) else None
         set_send_timeout(conn, SEND_TIMEOUT)
         wlock = threading.Lock()
+        stale = None
         with self.lock:
+            if dev and base in self.users and self.devs.get(base) == dev:
+                # le même appareil revient (réseau coupé) avant que l'ancienne liaison soit morte : il reprend sa place
+                stale = self.users.pop(base)[0]
+                for k in [k for k, (a, b) in self.offers.items() if base in (a, b)]:
+                    self.offers.pop(k, None)
             nick, n = base, 2
             while nick in self.users:
                 nick, n = f"{base} ({n})", n + 1
             self.users[nick] = (conn, wlock)
+            self.devs[nick] = dev
+        if stale is not None:
+            try:
+                stale.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         try:
             send_json(conn, {"t": "welcome", "nick": nick}, wlock)
             self._broadcast_users()
@@ -247,12 +262,16 @@ class Relay:
             pass
         finally:
             with self.lock:
-                self.users.pop(nick, None)
-                self.avatars.pop(nick, None)
-                for k in [k for k, (a, b) in self.offers.items() if nick in (a, b)]:
-                    self.offers.pop(k, None)
+                mine = self.users.get(nick, (None,))[0] is conn  # sinon : place déjà reprise par la reconnexion
+                if mine:
+                    self.users.pop(nick, None)
+                    self.avatars.pop(nick, None)
+                    self.devs.pop(nick, None)
+                    for k in [k for k, (a, b) in self.offers.items() if nick in (a, b)]:
+                        self.offers.pop(k, None)
             conn.close()
-            self._broadcast_users()
+            if mine:
+                self._broadcast_users()
 
     def _route(self, nick, msg):
         t, to, oid = msg.get("t"), msg.get("to"), msg.get("id")
@@ -361,7 +380,7 @@ def pipe(src, dst):
 class Client:
     """on_event(msg) est appelé depuis des threads réseau."""
 
-    def __init__(self, host, port, nick, on_event):
+    def __init__(self, host, port, nick, on_event, dev=None):
         self.host, self.port, self.on_event = host, port, on_event
         self.sock = socket.create_connection((host, port), timeout=10)
         self.sock.settimeout(None)
@@ -369,7 +388,7 @@ class Client:
         self.pending = {}  # id -> chemin du fichier proposé
         self.signals = {}  # id -> file des messages p2p/relay d'un transfert reçu
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        send_json(self.sock, {"t": "hello", "nick": nick}, self.wlock)
+        send_json(self.sock, {"t": "hello", "nick": nick, **({"dev": dev} if dev else {})}, self.wlock)
         self.nick = nick
         self.last_rx = time.monotonic()
         self.ka_ok = False  # le serveur répond aux battements (serveurs récents)

@@ -44,6 +44,8 @@ object Hub {
     const val CH_MSG = "messages"
     const val CH_SERVICE = "service"
     private const val RETRY_MS = 3000L
+    private const val UPDATE_EVERY_MS = 3 * 3600_000L
+    private const val UPDATE_NOTIF = 777
     private const val AVATAR = 80
     private val main = Handler(Looper.getMainLooper())
     lateinit var app: Context
@@ -69,6 +71,9 @@ object Hub {
     private val prefs get() = app.getSharedPreferences("cfg", Context.MODE_PRIVATE)
     val nick: String get() = prefs.getString("nick", "") ?: ""
     val myAvatar: String? get() = prefs.getString("avatar", null)
+    // identifiant secret de ce téléphone : après une coupure réseau, le serveur le reconnaît (pas de « (2) »)
+    private val dev: String get() = prefs.getString("dev", null) ?: newId().also { prefs.edit().putString("dev", it).apply() }
+    @Volatile private var lastUpdateCheck = 0L
 
     fun start(ctx: Context) {
         if (started) return
@@ -80,7 +85,7 @@ object Hub {
         myAvatar?.let { decodeAvatar(it) }?.let { photos[nick] = it }
         loadJobs()
         Thread({ connectLoop() }, "buakela-connexion").apply { isDaemon = true }.start()
-        Thread({ checkUpdate() }, "buakela-maj").apply { isDaemon = true }.start()
+        Thread({ while (true) { checkUpdate(); Thread.sleep(UPDATE_EVERY_MS) } }, "buakela-maj").apply { isDaemon = true }.start()
     }
 
     private fun connectLoop() {
@@ -88,7 +93,7 @@ object Hub {
             if (client == null && nick.isNotBlank()) {
                 try {
                     val (h, p) = lookupAddress()
-                    val c = Client(h, p, nick) { m -> main.post { handle(m) } }
+                    val c = Client(h, p, nick, dev) { m -> main.post { handle(m) } }
                     main.post { client = c; status = "Connecté"; refresh() }
                 } catch (e: Exception) {
                     main.post { status = "Serveur injoignable — nouvel essai…"; refresh() }
@@ -480,7 +485,14 @@ object Hub {
         runCatching { app.getSystemService(NotificationManager::class.java).notify(id, b.build()) } // refusé si notifications coupées
     }
 
+    /** À chaque retour sur l'appli (au plus toutes les 10 min) : l'appli reste ouverte en fond, sinon on ne verrait jamais la mise à jour. */
+    fun checkUpdateSoon() {
+        if (System.currentTimeMillis() - lastUpdateCheck < 10 * 60_000L) return
+        Thread({ checkUpdate() }, "buakela-maj2").apply { isDaemon = true }.start()
+    }
+
     private fun checkUpdate() {
+        lastUpdateCheck = System.currentTimeMillis()
         runCatching {
             val c = URL("https://api.github.com/repos/triskel1990/buakela-ngai/releases/latest").openConnection() as HttpURLConnection
             c.setRequestProperty("Accept", "application/vnd.github+json")
@@ -494,7 +506,10 @@ object Hub {
                 val a = assets.getJSONObject(i)
                 val url = a.optString("browser_download_url")
                 if (a.optString("name") == "BUAKELA-NGAI.apk" && url.startsWith("https://github.com/")) {
-                    main.post { updateUrl = url; updateTag = tag; refresh() }
+                    main.post {
+                        if (updateTag != tag) notify(UPDATE_NOTIF, "Mise à jour BUAKELA NGAI", "Version $tag disponible — touchez pour l'installer", null)
+                        updateUrl = url; updateTag = tag; refresh()
+                    }
                 }
             }
         }
