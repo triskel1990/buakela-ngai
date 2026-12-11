@@ -30,7 +30,7 @@ jobs:
         run: python test_buakela.py
       - name: Capture de la fenêtre sous Linux
         if: runner.os == 'Linux'
-        run: xvfb-run -s "-screen 0 1280x800x24" python ci_shot.py linux-gui.png
+        run: xvfb-run -s "-screen 0 1280x800x24" python -X faulthandler ci_shot.py linux-gui.png
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
