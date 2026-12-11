@@ -1,0 +1,48 @@
+NARRATION DE LA PRÉSENTATION BUAKELA NGAI — textes pour ElevenLabs
+=================================================================
+
+Un fichier audio par scène. Enregistre chaque fichier sous le nom indiqué, TOUS dans :
+    C:\Users\Christian goma\Desktop\BUAKELA_NGAI\presentation\voix\
+Formats acceptés : .mp3, .wav ou .m4a. Même voix et mêmes réglages partout.
+Copie uniquement le texte entre les guillemets « ».
+Les noms techniques sont écrits comme ils se prononcent (« U S B », « Git Hub »…) pour que la voix les lise bien.
+
+Ensuite, double-clique sur  presentation\fabriquer-video.bat  (ou lance : python presentation\render.py).
+La vidéo se cale toute seule sur la durée de chaque voix.
+
+
+presentation_00.mp3 — Introduction
+« Voici BUAKELA NGAI. En lingala, cela veut dire : envoie-moi. Une application gratuite pour envoyer des fichiers et discuter, entre ordinateurs Windows, Linux et téléphones Android. »
+
+presentation_01.mp3 — Le problème
+« Envoyer un gros fichier, c'est souvent un casse-tête. Les e-mails refusent les pièces jointes trop lourdes, les clés U S B obligent à se déplacer, et les services en ligne limitent la taille ou deviennent payants. »
+
+presentation_02.mp3 — Partout, entre tous vos appareils
+« Avec BUAKELA NGAI, il suffit que la personne ait l'application. Du PC vers le PC d'un ami, de l'ordinateur vers le téléphone, ou du téléphone vers l'ordinateur : vos fichiers passent par internet, où que vous soyez. »
+
+presentation_03.mp3 — Comment ça marche
+« Au premier lancement, choisissez un pseudo et, si vous voulez, une photo. Les personnes connectées apparaissent à gauche. Choisissez-en une, cliquez sur Fichier, et c'est parti. Le destinataire accepte, puis choisit où enregistrer : rien n'arrive sans son accord. »
+
+presentation_04.mp3 — Aucune limite de taille
+« Un film, un dossier entier, même cent gigaoctets : il n'y a pas de limite de taille. La vitesse et le temps restant s'affichent. Si la connexion est rapide, le fichier va vite ; si elle est lente, il avance plus doucement, mais il arrive. »
+
+presentation_05.mp3 — Pause et reprise automatiques
+« Et si votre ami se déconnecte en plein envoi ? Le transfert se met en pause. Dès qu'il revient en ligne, il reprend exactement là où il s'était arrêté, même après avoir fermé l'application ou redémarré l'ordinateur. Rien n'est perdu, rien n'est à recommencer. »
+
+presentation_06.mp3 — La messagerie
+« BUAKELA NGAI, c'est aussi une messagerie. Des bulles claires, une pastille rouge pour les messages non lus, une notification en bas de l'écran, et deux coches : envoyé, puis vu. »
+
+presentation_07.mp3 — Amis ou tout le monde
+« Quand il y a beaucoup de monde en ligne, la barre de recherche retrouve un surnom en un instant. Touchez l'étoile pour ajouter un ami, puis basculez entre vos amis et tout le monde. Sans amis enregistrés, vous voyez simplement toutes les personnes connectées. »
+
+presentation_08.mp3 — Sur Android
+« Sur téléphone Android, on retrouve tout : les personnes en ligne, les discussions, l'envoi et la réception de fichiers. Les fichiers reçus arrivent dans Téléchargements, et l'application reste connectée même écran éteint. Sur téléphone, les fichiers passent par le serveur : c'est un peu plus lent qu'entre deux ordinateurs. »
+
+presentation_09.mp3 — La sécurité
+« Votre ordinateur reste le vôtre. Aucun fichier n'est reçu sans votre accord, et un avertissement apparaît avant de recevoir un programme. Les noms de fichiers déguisés sont démasqués, les mises à jour viennent uniquement de la source officielle, et l'application n'ouvre jamais d'elle-même un fichier reçu : c'est vous qui décidez. »
+
+presentation_10.mp3 — Toujours à jour
+« Les nouvelles versions s'installent toutes seules sur Windows et Linux. Sur Android, un bandeau vous propose la mise à jour. L'application est gratuite, sans publicité, et sans compte à créer. »
+
+presentation_11.mp3 — Conclusion
+« BUAKELA NGAI. Envoie-moi, partout. Une création de The King 3. »

@@ -10,3 +10,6 @@ android/local.properties
 *.keystore
 *.spec
 NUL
+presentation/_tmp/
+presentation/voix/
+presentation/*.mp4
