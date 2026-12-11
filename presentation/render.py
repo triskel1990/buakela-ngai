@@ -746,7 +746,7 @@ def scene_outro(img, d, t, T, ctx):
     text(d, (960, 680), f"Créé par {AUTHOR}", 36, TXT, a3, "b", "ma")
     text(d, (960, 738), "Gratuit  ·  Windows, Linux et Android  ·  © 2026", 24, MUT, a3, "r", "ma")
     a4 = prog(t, 2.4, 0.8)
-    link = "github.com/triskel1990/buakela-ngai"
+    link = "https://github.com/triskel1990/buakela-ngai/releases/tag/v1.4.1"
     w = tw(link, 30, "sb") + 36
     chip(d, 960 - w / 2, 820 + (1 - a4) * 20, link, a4, ACC, TXT, 30, None)
 
