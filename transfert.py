@@ -28,6 +28,7 @@ DIRECTORY = "https://ntfy.sh/buakela-ngai-3112fcbcaf9aa8e4"
 ADDR_RE = re.compile(r"^[\w.-]+:\d{1,5}$")
 TUNNEL_RETRY = 5
 CHAT_MAX = 4000  # caractères par message
+AVATAR_MAX = 60_000  # photo de profil : PNG en base64 (80 px ≈ 10 Ko)
 INSTANCE = uuid.uuid4().hex  # identité de ce serveur : un vieux tunnel qui pointe encore ici ne compte pas comme "autre serveur"
 REPUBLISH_EVERY = 300  # s : l'annuaire garde les messages 12 h, et le réseau peut ne pas être prêt au démarrage
 SERVER_LOG = Path.home() / ".buakela_ngai_server.log"
@@ -65,6 +66,7 @@ class Relay:
         self.users = {}       # pseudo -> (socket, verrou d'écriture)
         self.offers = {}      # id -> (expéditeur, destinataire)
         self.waiting = {}     # id -> (rôle, socket, Event)
+        self.avatars = {}     # pseudo -> photo de profil (PNG base64)
 
     def serve_forever(self):
         while True:
@@ -127,6 +129,10 @@ class Relay:
         try:
             send_json(conn, {"t": "welcome", "nick": nick}, wlock)
             self._broadcast_users()
+            with self.lock:
+                profiles = list(self.avatars.items())
+            for who, av in profiles:
+                send_json(conn, {"t": "profile", "nick": who, "avatar": av}, wlock)
             for line in conn.makefile("rb"):
                 msg = json.loads(line)
                 self._route(nick, msg)
@@ -135,11 +141,21 @@ class Relay:
         finally:
             with self.lock:
                 self.users.pop(nick, None)
+                self.avatars.pop(nick, None)
             conn.close()
             self._broadcast_users()
 
     def _route(self, nick, msg):
         t, to, oid = msg.get("t"), msg.get("to"), msg.get("id")
+        if t == "profile":
+            av = msg.get("avatar")
+            if isinstance(av, str) and len(av) <= AVATAR_MAX:
+                with self.lock:
+                    self.avatars[nick] = av
+                    targets = [n for n in self.users if n != nick]
+                for n in targets:
+                    self._send_to(n, {"t": "profile", "nick": nick, "avatar": av})
+            return
         if t == "chat":
             text = msg.get("text")
             if isinstance(text, str) and text.strip() and isinstance(to, str):
@@ -263,6 +279,9 @@ class Client:
                               "name": os.path.basename(path),
                               "size": os.path.getsize(path)}, self.wlock)
         return oid
+
+    def set_avatar(self, b64):
+        self._send({"t": "profile", "avatar": b64})
 
     def chat(self, to, text):
         self._send({"t": "chat", "to": to, "text": text[:CHAT_MAX]})
@@ -545,14 +564,14 @@ def start_background_server():
                      creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
 
 
-def register_startup():
-    """Relance le serveur à chaque démarrage de Windows (seulement pour le .exe)."""
+def register_startup(name="BUAKELA NGAI", args=("--server",)):
+    """Lancement à chaque démarrage de Windows (seulement pour le .exe) : le serveur, ou la fenêtre cachée."""
     if not getattr(sys, "frozen", False):
         return
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
                         0, winreg.KEY_SET_VALUE) as k:
-        winreg.SetValueEx(k, "BUAKELA NGAI", 0, winreg.REG_SZ, subprocess.list2cmdline(_self_cmd()))
+        winreg.SetValueEx(k, name, 0, winreg.REG_SZ, subprocess.list2cmdline([sys.executable, *args]))
 
 
 if __name__ == "__main__":

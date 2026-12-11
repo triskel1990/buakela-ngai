@@ -1,14 +1,19 @@
 """Mise à jour automatique : compare VERSION à la dernière release GitHub et remplace l'exe."""
 import json
 import os
+import time
 import subprocess
 import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO = "triskel1990/buakela-ngai"  # "compte/depot" GitHub ; vide = mises à jour désactivées
-ASSETS = ("BUAKELA.NGAI.exe", "BUAKELA NGAI.exe")  # GitHub remplace souvent les espaces par des points
+# Nom du fichier dans la Release. Volontairement différent de celui de la v1.1.0 : l'installateur de la v1.1.0
+# ne remplace pas bien l'exe, il ne doit donc jamais trouver de mise à jour (installer la v1.2.0 à la main une fois).
+ASSETS = ("BUAKELA-NGAI.exe",)
+ATTEMPT_FILE = os.path.join(os.path.expanduser("~"), ".buakela_ngai_update.json")
+RETRY_SAME_AFTER = 6 * 3600  # une version déjà tentée n'est pas retéléchargée avant 6 h (pas de boucle)
 API = "https://api.github.com/repos/{}/releases/latest"
 
 
@@ -28,7 +33,7 @@ def check():
     with urllib.request.urlopen(req, timeout=10) as r:
         rel = json.loads(r.read())
     tag = str(rel.get("tag_name", ""))
-    if _ver(tag) <= _ver(VERSION):
+    if _ver(tag) <= _ver(VERSION) or _recently_tried(tag):
         return None
     for a in rel.get("assets", []):
         if a.get("name") in ASSETS and str(a.get("browser_download_url", "")).startswith("https://github.com/"):
@@ -36,10 +41,28 @@ def check():
     return None
 
 
-def install(url):
+def _recently_tried(tag):
+    try:
+        with open(ATTEMPT_FILE, encoding="utf-8") as f:
+            last = json.load(f)
+        return last.get("tag") == tag and time.time() - float(last.get("time", 0)) < RETRY_SAME_AFTER
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _remember_try(tag):
+    try:
+        with open(ATTEMPT_FILE, "w", encoding="utf-8") as f:
+            json.dump({"tag": tag, "time": time.time()}, f)
+    except OSError:
+        pass
+
+
+def install(url, tag=""):
     """Télécharge la nouvelle version puis la met en place via un petit script (l'exe ouvert est verrouillé).
     Le script ferme toutes les copies (interface + serveur), remplace l'exe et relance l'interface,
     qui relance elle-même le serveur sur le PC serveur. L'appelant doit quitter juste après."""
+    _remember_try(tag)
     exe = sys.executable
     new = exe + ".new"
     with urllib.request.urlopen(url, timeout=60) as r, open(new, "wb") as f:
@@ -53,14 +76,15 @@ def install(url):
     name = os.path.basename(exe)
     with open(bat, "w", encoding="mbcs") as f:
         f.write(f"""@echo off
-timeout /t 2 /nobreak >nul
+ping -n 3 127.0.0.1 >nul
 taskkill /f /im "{name}" >nul 2>&1
 set n=0
 :retry
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul
 move /y "{new}" "{exe}" >nul 2>&1 && goto ok
 set /a n+=1
-if %n% lss 20 goto retry
+if %n% lss 30 goto retry
+del "{new}" >nul 2>&1
 :ok
 start "" "{exe}"
 del "%~f0"

@@ -55,6 +55,38 @@ assert transfert.server_id("127.0.0.1", relay.port) == transfert.INSTANCE
 assert transfert.server_id("127.0.0.1", 9, timeout=1) is None
 print("messagerie + ping serveur : OK")
 
+# photo de profil : transmise aux autres, et aux nouveaux arrivants
+import avatar, base64, io
+from PIL import Image
+pic = os.path.join(tempfile.mkdtemp(), "moi.jpg")
+Image.new("RGB", (300, 200), (200, 50, 50)).save(pic)
+b64 = avatar.make_avatar(pic)
+im = Image.open(io.BytesIO(base64.b64decode(b64)))
+assert im.size == (80, 80) and im.mode == "RGBA" and im.getpixel((0, 0))[3] == 0  # coins transparents = rond
+a.set_avatar(b64)
+m = wait(qb, lambda m: m["t"] == "profile")
+assert m["nick"] == "Alice" and m["avatar"] == b64
+a.set_avatar("x" * (transfert.AVATAR_MAX + 1))  # trop grosse : ignorée
+qc = queue.Queue()
+c = Client("127.0.0.1", relay.port, "Carla", qc.put)
+m = wait(qc, lambda m: m["t"] == "profile")
+assert m["nick"] == "Alice" and m["avatar"] == b64
+c.close()
+try:
+    avatar.make_avatar(__file__)
+    raise AssertionError("un .py n'est pas une image")
+except OSError:
+    pass
+print("photo de profil : OK")
+
+import notify
+shown = []
+assert notify.claim_instance(lambda: shown.append(1), port=5099)
+assert not notify.claim_instance(lambda: None, port=5099)  # 2e fenêtre : réveille la 1re et s'arrête
+time.sleep(0.5)
+assert shown == [1]
+print("une seule fenêtre à la fois : OK")
+
 import update
 assert update._ver("v1.10.0") > update._ver("1.9.9") > update._ver("") and update.check() is None
 print("comparaison des versions : OK")
