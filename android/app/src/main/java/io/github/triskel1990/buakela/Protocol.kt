@@ -19,18 +19,30 @@ import java.util.concurrent.TimeUnit
 /** Même protocole que le client Python (transfert.py). Aucune dépendance Android : testable sur un PC. */
 const val DIRECTORY = "https://ntfy.sh/buakela-ngai-3112fcbcaf9aa8e4"
 const val CHAT_MAX = 4000
-private const val CHUNK = 256 * 1024
-private const val PAIR_TIMEOUT_S = 60L
+internal const val CHUNK = 256 * 1024
+internal const val PAIR_TIMEOUT_S = 60L
 const val ACK_TIMEOUT_MS = 120_000
 private const val MAX_LINE = 256 * 1024      // octets par message de contrôle (photo comprise)
-private const val KA_EVERY_MS = 25_000L      // battement de cœur (garde la ligne ouverte)
-private const val KA_DEAD_MS = 80_000L       // rien reçu depuis : connexion morte -> reconnexion
-private val ID_RE = Regex("^[0-9a-f]{32}$")
+internal const val KA_EVERY_MS = 25_000L      // battement de cœur (garde la ligne ouverte)
+internal const val KA_DEAD_MS = 80_000L       // rien reçu depuis : connexion morte -> reconnexion
+internal val ID_RE = Regex("^[0-9a-f]{32}$")
 // Seuls types acceptés du réseau : un faux serveur ne peut rien déclencher d'autre.
 private val NET_TYPES = setOf("welcome", "users", "chat", "chat_gone", "profile", "offer", "accept", "decline",
     "cancel", "gone", "p2p", "relay", "ka", "seen")
 fun newId(): String = UUID.randomUUID().toString().replace("-", "")
-private val ADDR_RE = Regex("^[\\w.-]+:\\d{1,5}$")
+
+/** Une ligne de contrôle, bornée : un message géant coupe la connexion au lieu de remplir la mémoire. */
+internal fun readLineBounded(inp: InputStream): String? {
+    val buf = java.io.ByteArrayOutputStream()
+    while (true) {
+        val b = inp.read()
+        if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
+        if (b == '\n'.code) return buf.toString("UTF-8")
+        buf.write(b)
+        if (buf.size() > MAX_LINE) throw IOException("message trop long")
+    }
+}
+internal val ADDR_RE = Regex("^[\\w.-]+:\\d{1,5}$")
 
 /** Adresse du serveur publiée dans l'annuaire (validée : elle vient d'internet). */
 fun lookupAddress(): Pair<String, Int> {
@@ -44,6 +56,26 @@ fun lookupAddress(): Pair<String, Int> {
     val last = msgs.lastOrNull() ?: throw IOException("serveur éteint (aucune adresse publiée)")
     val i = last.lastIndexOf(':')
     return last.substring(0, i) to last.substring(i + 1).toInt()
+}
+
+/** Identité du serveur BUAKELA qui répond à cette adresse, ou null si aucun ne répond. */
+fun serverId(host: String, port: Int, timeoutMs: Int = 8000): String? = try {
+    Socket().use { s ->
+        s.connect(InetSocketAddress(host, port), timeoutMs)
+        s.soTimeout = timeoutMs
+        s.getOutputStream().apply { write("{\"t\": \"ping\"}\n".toByteArray()); flush() }
+        val r = readLineBounded(s.getInputStream())?.let { JSONObject(it) }
+        if (r?.optString("t") == "pong") r.optString("id").ifEmpty { null } else null
+    }
+} catch (e: Exception) {
+    null
+}
+
+/** Publie l'adresse de ce serveur dans l'annuaire. */
+fun publishAddress(addr: String) {
+    val c = URL(DIRECTORY).openConnection() as HttpURLConnection
+    c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 10_000; c.readTimeout = 10_000
+    try { c.outputStream.use { it.write(addr.toByteArray()) }; c.inputStream.use { it.readBytes() } } finally { c.disconnect() }
 }
 
 /** Fichier proposé : nom, taille, et de quoi l'ouvrir (au début). */
@@ -93,17 +125,6 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
     }
 
     /** Une ligne JSON, limitée à MAX_LINE octets (un message géant ne peut pas saturer la mémoire). */
-    private fun readLineBounded(inp: InputStream): String? {
-        val buf = java.io.ByteArrayOutputStream()
-        while (true) {
-            val b = inp.read()
-            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
-            if (b == '\n'.code) return buf.toString("UTF-8")
-            buf.write(b)
-            if (buf.size() > MAX_LINE) throw IOException("message trop long")
-        }
-    }
-
     private fun reader() {
         try {
             val inp = java.io.BufferedInputStream(sock.getInputStream(), 64 * 1024)

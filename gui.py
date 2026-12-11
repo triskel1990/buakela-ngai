@@ -26,6 +26,7 @@ RETRY_MS = 3000
 RETRY_SEND_MS = 10000
 RESUME_WINDOW = 30 * 60  # s : passé ce délai, une reprise redemande l'accord (pseudo peut-être usurpé)
 UPDATE_EVERY_MS = 6 * 3600 * 1000
+DIRECTORY_WATCH_MS = 60000  # chaque appareil vérifie l'annuaire : si le serveur change, on le suit
 SERVER_WATCH_MS = 30000  # PC serveur : relance le serveur s'il s'est arrêté
 UPDATE_WAIT_MS = 30000  # une mise à jour attend la fin des transferts en cours
 # Sous Linux : police standard qui contient ★ ☆ ⟳ ✓ ✕ (sinon Tk va chercher une police emoji et plante)
@@ -113,14 +114,21 @@ def label(parent, text, bg="bg", fg="text", size=10, bold=False, **kw):
 
 def load_config():
     try:
-        return json.loads(CONFIG.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not cfg.get("host_v15"):  # 1.5 : chaque appareil peut servir de serveur, on ne dépend plus d'un seul PC
+        cfg.update(host=True, host_v15=True)
+        try:
+            CONFIG.write_text(json.dumps(cfg), encoding="utf-8")
+        except OSError:
+            pass
+    return cfg
 
 
 def setup_dialog(root, cfg=None):
     """Premier lancement (ou bouton Paramètres) : pseudo + serveur."""
-    cfg = cfg or {"nick": "", "server": "auto", "host": False}
+    cfg = cfg or {"nick": "", "server": "auto", "host": True, "host_v15": True}
     win = tk.Toplevel(root)
     win.title(f"{APP} — profil et configuration")
     win.configure(bg=C["bg"], padx=24, pady=18)
@@ -135,7 +143,8 @@ def setup_dialog(root, cfg=None):
     e.focus()
     label(win, "Adresse du serveur (laisser « auto »)").pack(anchor="w")
     ttk.Entry(win, textvariable=server, width=38).pack(anchor="w", pady=(2, 10))
-    ttk.Checkbutton(win, text="Ce PC est le serveur (un seul PC du groupe)", variable=host).pack(anchor="w", pady=(0, 14))
+    ttk.Checkbutton(win, text="Ce PC peut servir de serveur (recommandé : le groupe ne dépend d'aucun appareil)",
+                    variable=host).pack(anchor="w", pady=(0, 14))
 
     label(win, "Photo de profil").pack(anchor="w")
     prow = tk.Frame(win, bg=C["bg"])
@@ -300,7 +309,7 @@ class App:
         self.connect()
         root.after(50, self.pump)
         root.after(2000, self.check_update)
-        root.after(REPUBLISH_EVERY * 1000, self.recheck_host)
+        root.after(DIRECTORY_WATCH_MS, self.recheck_host)
         root.after(SERVER_WATCH_MS, self.watch_server)
         root.bind("<FocusIn>", lambda _: self.flush_seen())  # on revient sur la fenêtre : « Vu » pour la discussion ouverte
 
@@ -448,11 +457,22 @@ class App:
         return ("127.0.0.1", PORT), "ce PC est le serveur"
 
     def recheck_host(self):
-        """Le serveur actif peut changer (tunnel renouvelé toutes les 60 min) : on suit."""
-        if self.cfg.get("host"):
-            threading.Thread(target=lambda: self.q.put({"t": "retarget", "to": self.host_target()[0]}),
-                             daemon=True).start()
-        self.root.after(REPUBLISH_EVERY * 1000, self.recheck_host)
+        """Le serveur actif peut changer (tunnel renouvelé, autre appareil qui prend le relais) : tout le monde suit."""
+        def look():
+            if self.cfg.get("host"):
+                to = self.host_target()[0]
+            elif self.cfg["server"].strip().lower() == "auto":
+                try:
+                    to = lookup_address()
+                except (OSError, ValueError):
+                    return
+                if not server_id(*to):  # adresse publiée morte : on ne lâche pas une connexion qui marche
+                    return
+            else:
+                return
+            self.q.put({"t": "retarget", "to": to})
+        threading.Thread(target=look, daemon=True).start()
+        self.root.after(DIRECTORY_WATCH_MS, self.recheck_host)
 
     def connect(self):
         try:

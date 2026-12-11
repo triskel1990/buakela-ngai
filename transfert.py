@@ -51,6 +51,7 @@ TUNNEL_RETRY = 5
 CHAT_MAX = 4000  # caractères par message
 AVATAR_MAX = 60_000  # photo de profil : PNG en base64 (80 px ≈ 10 Ko)
 INSTANCE = uuid.uuid4().hex  # identité de ce serveur : un vieux tunnel qui pointe encore ici ne compte pas comme "autre serveur"
+RESERVE_CHECK = 30  # s : serveur en réserve, vérifie que le serveur actif répond toujours
 REPUBLISH_EVERY = 300  # s : l'annuaire garde les messages 12 h, et le réseau peut ne pas être prêt au démarrage
 SERVER_LOG = Path.home() / ".buakela_ngai_server.log"
 P2P = os.environ.get("BUAKELA_NO_P2P") != "1"  # mode direct pair-à-pair (repli automatique sur le serveur)
@@ -755,10 +756,11 @@ def _keep_published(p, addr, log):
             other = _other_server(addr)
             if other:
                 log(f"Un autre serveur est déjà actif ({other[0]}:{other[1]}) : ce PC reste en réserve")
+                wait = RESERVE_CHECK  # en réserve : on vérifie souvent, pour prendre le relais vite s'il s'éteint
             else:
                 publish_address(addr)
                 log(f"Adresse publiée : {addr}")
-            wait = REPUBLISH_EVERY
+                wait = REPUBLISH_EVERY
         except OSError as e:
             log(f"Annuaire injoignable ({e}), nouvel essai dans 10 s")
             wait = 10

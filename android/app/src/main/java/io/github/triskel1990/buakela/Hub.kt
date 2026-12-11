@@ -46,6 +46,8 @@ object Hub {
     private const val RETRY_MS = 3000L
     private const val UPDATE_EVERY_MS = 3 * 3600_000L
     private const val UPDATE_NOTIF = 777
+    private const val HOST_CHECK_MS = 30_000L     // serveur : vérifie qu'il est seul ; client : suit l'annuaire
+    private const val REPUBLISH_MS = 300_000L
     private const val AVATAR = 80
     private val main = Handler(Looper.getMainLooper())
     lateinit var app: Context
@@ -86,6 +88,7 @@ object Hub {
         loadJobs()
         updateLocks()
         Thread({ connectLoop() }, "buakela-connexion").apply { isDaemon = true }.start()
+        Thread({ watchDirectory() }, "buakela-annuaire").apply { isDaemon = true }.start()
         Thread({ while (true) { checkUpdate(); Thread.sleep(UPDATE_EVERY_MS) } }, "buakela-maj").apply { isDaemon = true }.start()
     }
 
@@ -93,14 +96,79 @@ object Hub {
         while (true) {
             if (client == null && nick.isNotBlank()) {
                 try {
-                    val (h, p) = lookupAddress()
+                    // le serveur publié répond ? on le rejoint. Sinon ce téléphone devient le serveur du groupe.
+                    val published = runCatching { lookupAddress() }.getOrNull()
+                    val pubId = published?.let { serverId(it.first, it.second) }
+                    val local = relay
+                    val (h, p) = when {
+                        pubId != null && pubId == local?.instance -> "127.0.0.1" to local.port
+                        pubId != null -> published
+                        else -> "127.0.0.1" to becomeServer().port
+                    }
                     val c = Client(h, p, nick, dev) { m -> main.post { handle(m) } }
-                    main.post { client = c; status = "Connecté"; refresh() }
+                    main.post { client = c; status = if (h == "127.0.0.1") "Connecté (ce téléphone est le serveur)" else "Connecté"; refresh() }
                 } catch (e: Exception) {
                     main.post { status = "Serveur injoignable — nouvel essai…"; refresh() }
                 }
             }
             Thread.sleep(RETRY_MS)
+        }
+    }
+
+    // ---- chaque appareil peut être le serveur : un seul publié à la fois, les autres en réserve
+    @Volatile private var relay: Relay? = null
+    @Volatile private var tunnel: Tunnel? = null
+    @Volatile private var hosting = false
+
+    @Synchronized private fun becomeServer(): Relay {
+        relay?.let { return it }
+        val r = Relay().start()
+        relay = r
+        hosting = true
+        Thread({ hostLoop(r) }, "buakela-serveur").apply { isDaemon = true }.start()
+        return r
+    }
+
+    /** Tunnel + publication tant que personne d'autre ne sert ; s'il y a déjà un serveur actif, on lui laisse la place. */
+    private fun hostLoop(r: Relay) {
+        var addr: String? = null
+        var lastPublish = 0L
+        while (hosting && relay === r) {
+            try {
+                if (tunnel?.alive != true) {
+                    tunnel?.close()
+                    val t = Tunnel(r.port, java.io.File(app.filesDir, "cle_tunnel"))
+                    addr = t.open(); tunnel = t; lastPublish = 0L
+                }
+                val other = runCatching { lookupAddress() }.getOrNull()
+                val otherId = other?.let { serverId(it.first, it.second) }
+                if (otherId != null && otherId != r.instance) { stepDown(r); return }  // un autre serveur actif : réserve
+                val a = addr
+                if (a != null && (otherId == null || System.currentTimeMillis() - lastPublish > REPUBLISH_MS)) {
+                    publishAddress(a); lastPublish = System.currentTimeMillis()
+                }
+            } catch (_: Exception) {
+            }
+            Thread.sleep(HOST_CHECK_MS)
+        }
+    }
+
+    @Synchronized private fun stepDown(r: Relay) {
+        if (relay !== r) return
+        hosting = false
+        tunnel?.close(); tunnel = null
+        relay = null
+        r.close()  // notre propre connexion tombe : elle se refait vers le serveur actif
+    }
+
+    /** Appareil en simple client : si le serveur publié change (autre appareil, tunnel renouvelé), on le suit. */
+    private fun watchDirectory() {
+        while (true) {
+            Thread.sleep(HOST_CHECK_MS)
+            val c = client ?: continue
+            if (c.host == "127.0.0.1") continue
+            val pub = runCatching { lookupAddress() }.getOrNull() ?: continue
+            if (pub != c.host to c.port && serverId(pub.first, pub.second) != null) runCatching { c.close() }
         }
     }
 

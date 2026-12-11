@@ -59,6 +59,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.github.mwiede:jsch:2.28.9") // tunnel SSH : un téléphone peut aussi servir de serveur
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303") // le vrai org.json (celui d'android.jar est vide en test)
 }
