@@ -95,7 +95,7 @@ class Relay(port: Int = 0) {
             "hello" -> control(c, inp, first)
             "data" -> data(c, inp, first)
             "ping" -> {  // « un serveur BUAKELA tourne-t-il ici ? »
-                runCatching { sendJson(c.getOutputStream(), Any(), JSONObject().put("t", "pong").put("id", instance)) }
+                runCatching { sendJson(c.getOutputStream(), Any(), JSONObject().put("t", "pong").put("id", instance).put("kind", "phone")) }
                 runCatching { c.close() }
             }
             else -> runCatching { c.close() }

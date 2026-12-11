@@ -71,7 +71,9 @@ assert wait(qa, lambda m: m["t"] == "chat_gone")["who"] == "Personne"
 assert transfert.server_id("127.0.0.1", relay.port) == transfert.INSTANCE
 assert transfert.server_id("127.0.0.1", 9, timeout=1) is None
 info = transfert.local_server_info(relay.port)  # le PC serveur relance un serveur d'une ancienne version
-assert info["v"] == transfert.VERSION and info["pid"] == os.getpid(), info
+assert info["v"] == transfert.VERSION and info["pid"] == os.getpid() and info["kind"] == "pc", info
+assert not transfert.is_phone_server(info)  # un PC passe avant un téléphone pour servir le groupe
+assert transfert.is_phone_server({"t": "pong", "id": "x", "kind": "phone"}) and transfert.is_phone_server({"t": "pong", "id": "x"})
 print("messagerie + ping serveur : OK")
 
 # photo de profil : transmise aux autres, et aux nouveaux arrivants

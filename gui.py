@@ -17,7 +17,8 @@ import notify
 import store
 import update
 from transfert import (CONFIG, ID_RE, PORT, REPUBLISH_EVERY, Client, human, lookup_address, parse_addr,
-                       is_dangerous, local_server_info, register_startup, safe_file_name, server_id, server_running,
+                       is_dangerous, is_phone_server, local_server_info, register_startup, safe_file_name, server_id, server_info,
+                       server_running,
                        start_background_server)
 
 APP = "BUAKELA NGAI"
@@ -446,11 +447,12 @@ class App:
 
     @staticmethod
     def host_target():
-        """PC serveur : si un AUTRE PC serveur est déjà actif, on le rejoint (sinon on serait seuls chacun de son côté)."""
+        """PC serveur : si un AUTRE PC serveur est déjà actif, on le rejoint (sinon on serait seuls chacun de son côté).
+        Un téléphone serveur, lui, laisse la place à ce PC (le tunnel de ce PC va publier son adresse)."""
         try:
             addr = lookup_address()
-            sid = server_id(*addr)
-            if sid and sid != server_id("127.0.0.1", PORT, timeout=2):
+            info = server_info(*addr)
+            if info and not is_phone_server(info) and str(info.get("id")) != server_id("127.0.0.1", PORT, timeout=2):
                 return addr, "un autre PC est le serveur"
         except (OSError, ValueError):
             pass

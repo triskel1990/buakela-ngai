@@ -215,7 +215,7 @@ class Relay:
             self._data(conn, first)
         elif first.get("t") == "ping":  # "un serveur BUAKELA tourne-t-il ici ?"
             try:
-                send_json(conn, {"t": "pong", "id": INSTANCE, "v": VERSION, "pid": os.getpid()})
+                send_json(conn, {"t": "pong", "id": INSTANCE, "v": VERSION, "pid": os.getpid(), "kind": "pc"})
             except OSError:
                 pass
             conn.close()
@@ -716,9 +716,14 @@ def run_tunnel(port, log):
 
 def local_server_info(port=PORT):
     """Version et processus du serveur de CE PC (pour le relancer après une mise à jour)."""
+    return server_info("127.0.0.1", port, 3)
+
+
+def server_info(host, port, timeout=8):
+    """Réponse du serveur BUAKELA à cette adresse (id, version, sorte d'appareil), ou None si aucun ne répond."""
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
-            s.settimeout(3)
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
             send_json(s, {"t": "ping"})
             r = read_line_raw(s)
             return r if r.get("t") == "pong" else None
@@ -726,16 +731,15 @@ def local_server_info(port=PORT):
         return None
 
 
+def is_phone_server(info):
+    """Serveur sur téléphone ? (Android 1.5.0 ne le disait pas, mais seul un PC donne son « pid »)."""
+    return info.get("kind") == "phone" or "pid" not in info
+
+
 def server_id(host, port, timeout=8):
     """Identité du serveur BUAKELA qui répond à cette adresse, ou None si aucun ne répond."""
-    try:
-        with socket.create_connection((host, port), timeout=timeout) as s:
-            s.settimeout(timeout)
-            send_json(s, {"t": "ping"})
-            r = read_line_raw(s)
-            return str(r.get("id")) if r.get("t") == "pong" else None
-    except (OSError, ValueError):
-        return None
+    r = server_info(host, port, timeout)
+    return str(r.get("id")) if r else None
 
 
 def _other_server(addr):
@@ -744,8 +748,9 @@ def _other_server(addr):
         other = lookup_address()
     except (OSError, ValueError):
         return None
-    sid = server_id(*other)
-    return other if sid and sid != INSTANCE else None
+    info = server_info(*other)
+    # un téléphone serveur laisse la place à un PC : on peut le tuer à tout moment (mémoire effacée, batterie)
+    return other if info and str(info.get("id")) != INSTANCE and not is_phone_server(info) else None
 
 
 def _keep_published(p, addr, log):
