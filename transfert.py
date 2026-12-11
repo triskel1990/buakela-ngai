@@ -537,7 +537,7 @@ def _keep_published(p, addr, log):
 
 def _server_log():
     """Console si présente, sinon fichier (l'exe fenêtré n'a pas de console)."""
-    if sys.stdout and sys.stdout.isatty():  # lancé par l'app, la sortie va nulle part : on écrit dans le fichier
+    if sys.stdout and not getattr(sys, "frozen", False):  # l'exe (lancé par l'app ou par Windows) écrit toujours dans le fichier
         return lambda *a: print(*a, flush=True)
     SERVER_LOG.write_text("", encoding="utf-8")
     lock = threading.Lock()

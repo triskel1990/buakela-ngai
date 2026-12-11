@@ -7,7 +7,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 REPO = "triskel1990/buakela-ngai"  # "compte/depot" GitHub ; vide = mises à jour désactivées
 # Nom du fichier dans la Release. Volontairement différent de celui de la v1.1.0 : l'installateur de la v1.1.0
 # ne remplace pas bien l'exe, il ne doit donc jamais trouver de mise à jour (installer la v1.2.0 à la main une fois).
