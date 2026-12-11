@@ -141,6 +141,26 @@ class Tray:
         self.icon.stop()
 
 
+def promote_tray_icon(exe):
+    """Windows 11 range les nouvelles icônes derrière la flèche ^ : on demande « toujours visible » pour la nôtre.
+    Windows l'applique au prochain démarrage de l'Explorateur (session suivante)."""
+    try:
+        import winreg
+        base = r"Control Panel\NotifyIconSettings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                sub = winreg.EnumKey(root, i)
+                with winreg.OpenKey(root, sub, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                    try:
+                        path = winreg.QueryValueEx(k, "ExecutablePath")[0]
+                    except OSError:
+                        continue
+                    if os.path.normcase(path) == os.path.normcase(exe):
+                        winreg.SetValueEx(k, "IsPromoted", 0, winreg.REG_DWORD, 1)
+    except (ImportError, OSError):
+        pass  # autre version de Windows : l'icône reste derrière la flèche
+
+
 def claim_instance(on_show, port=INSTANCE_PORT):
     """Vrai si on est la première fenêtre. Sinon on demande à la première de s'afficher et on renvoie Faux."""
     try:

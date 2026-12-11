@@ -584,6 +584,9 @@ class App:
             register_startup("BUAKELA NGAI (fenêtre)", ("--tray",))
         except OSError:
             pass
+        if getattr(sys, "frozen", False):  # Windows crée l'entrée de l'icône quelques secondes après son apparition
+            self.root.after(8000, lambda: threading.Thread(
+                target=notify.promote_tray_icon, args=(sys.executable,), daemon=True).start())
 
     def quit_app(self):
         if self.active and not messagebox.askyesno(APP, "Des transferts sont en cours. Quitter quand même ?"):
