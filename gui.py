@@ -26,7 +26,8 @@ RESUME_WINDOW = 30 * 60  # s : passé ce délai, une reprise redemande l'accord 
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 SERVER_WATCH_MS = 30000  # PC serveur : relance le serveur s'il s'est arrêté
 UPDATE_WAIT_MS = 30000  # une mise à jour attend la fin des transferts en cours
-FONT = "Segoe UI"
+# Sous Linux : police standard qui contient ★ ☆ ⟳ ✓ ✕ (sinon Tk va chercher une police emoji et plante)
+FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 PALETTE = ["#7B6CFF", "#5B8CFF", "#2FBF71", "#E0A030", "#D9534F", "#2F9BC9", "#C86BFA"]
 BADGE = "#E5484D"
 C = {"bg": "#0D0E12", "panel": "#15161D", "card": "#1C1E27", "line": "#2A2C38",
@@ -353,7 +354,7 @@ class App:
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_: self.refresh_users())
         ttk.Entry(side, textvariable=self.search).pack(fill="x")
-        label(side, "🔍 rechercher un surnom", bg="panel", fg="muted", size=8).pack(anchor="w", pady=(1, 6))
+        label(side, "rechercher un surnom", bg="panel", fg="muted", size=8).pack(anchor="w", pady=(1, 6))
         tabs = tk.Frame(side, bg=C["panel"])
         tabs.pack(fill="x", pady=(0, 6))
         self.view_btns = {}
@@ -372,7 +373,7 @@ class App:
         top_trans = tk.Frame(trans, bg=C["panel"])
         top_trans.pack(fill="x", pady=(0, 6))
         label(top_trans, "TRANSFERTS", bg="panel", fg="muted", size=8, bold=True).pack(side="left")
-        clear = label(top_trans, "🗑 Vider", bg="panel", fg="accent", size=8, bold=True)
+        clear = label(top_trans, "Vider", bg="panel", fg="accent", size=8, bold=True)
         clear.config(cursor="hand2")
         clear.pack(side="right")
         clear.bind("<Button-1>", lambda _: self.clear_transfers())
@@ -819,7 +820,7 @@ class App:
         elif self.job_stopped(oid, f"coupé à {pct:.0f} %"):
             pass
         else:
-            self.set_row(key, pct, f"⏸ interrompu à {pct:.0f} % — reprendra tout seul quand l'expéditeur renverra")
+            self.set_row(key, pct, f"Interrompu à {pct:.0f} % — reprendra tout seul quand l'expéditeur renverra")
             self.active.discard(key)
 
     # -- envois : file gardée sur le disque. Absent ou coupure -> pause ; retour -> reprise à l'octet près.
@@ -864,7 +865,7 @@ class App:
 
     def pause_row(self, fid, why):
         self.active.discard(fid)  # une pause ne bloque pas les mises à jour
-        self.set_row(fid, None, f"⏸ en pause — {why}. Reprise automatique dès que possible.")
+        self.set_row(fid, None, f"En pause — {why}. Reprise automatique dès que possible.")
 
     def job_stopped(self, oid, why):
         """Coupure ou absence : pause, puis nouvel essai (tout de suite si l'autre est toujours là)."""
