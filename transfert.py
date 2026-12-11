@@ -244,6 +244,7 @@ class Relay:
                 pass
         try:
             send_json(conn, {"t": "welcome", "nick": nick}, wlock)
+            threading.Thread(target=self._pinger, args=(conn, wlock), daemon=True).start()
             self._broadcast_users()
             with self.lock:
                 profiles = list(self.avatars.items())
@@ -272,6 +273,18 @@ class Relay:
             conn.close()
             if mine:
                 self._broadcast_users()
+
+    def _pinger(self, conn, wlock):
+        """Le serveur relance chaque client : un téléphone en veille est réveillé par le message et répond."""
+        while True:
+            time.sleep(KA_EVERY)
+            with self.lock:
+                if not any(c is conn for c, _ in self.users.values()):
+                    return
+            try:
+                send_json(conn, {"t": "ka", "q": 1}, wlock)
+            except OSError:
+                return
 
     def _route(self, nick, msg):
         t, to, oid = msg.get("t"), msg.get("to"), msg.get("id")
@@ -416,6 +429,8 @@ class Client:
                 self.last_rx = time.monotonic()
                 if msg.get("t") == "ka":
                     self.ka_ok = True
+                    if msg.get("q"):  # relance du serveur : on répond (pas de réponse à une réponse)
+                        send_json(self.sock, {"t": "ka"}, self.wlock)
                     continue
                 if msg.get("t") not in NET_TYPES:
                     continue  # ordre local (update, retarget…) ou inconnu : jamais accepté du réseau

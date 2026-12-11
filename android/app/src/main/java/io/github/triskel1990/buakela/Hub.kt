@@ -162,7 +162,7 @@ object Hub {
                 val what = "${safeName(m)} (${human(m.optLong("size"))})"
                 addMsg(who, null, "📎 $who propose $what")
                 val ask = askOffer
-                if (ask != null) ask(m) else notify(m.optString("id").hashCode(), who, "veut vous envoyer $what", who)
+                if (ask != null) ask(m) else notifyOffer(m, who, what)
             }
             "decline" -> {
                 val fid = jobOf[m.optString("id")]
@@ -471,7 +471,19 @@ object Hub {
         }.getOrNull()
     }
 
-    fun notify(id: Int, title: String, text: String, openChat: String?) {
+    /** Proposition de fichier, appli en arrière-plan : on peut accepter ou refuser depuis la notification. */
+    private fun notifyOffer(m: JSONObject, who: String, what: String) {
+        val id = m.optString("id")
+        fun action(act: String, label: String): Notification.Action {
+            val i = Intent(app, OfferReceiver::class.java).setAction(act).putExtra("id", id)
+            val pi = PendingIntent.getBroadcast(app, (act + id).hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            return Notification.Action.Builder(null, label, pi).build()
+        }
+        val warn = if (isDangerous(safeName(m))) "\n⚠ C'est un programme : n'acceptez que si vous l'attendiez." else ""
+        notify(id.hashCode(), who, "veut vous envoyer $what$warn", who, listOf(action(OfferReceiver.ACCEPT, "Accepter"), action(OfferReceiver.DECLINE, "Refuser")))
+    }
+
+    fun notify(id: Int, title: String, text: String, openChat: String?, actions: List<Notification.Action> = emptyList()) {
         val i = Intent(app, MainActivity::class.java).putExtra("chat", openChat).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pi = PendingIntent.getActivity(app, id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val b = Notification.Builder(app, CH_MSG)
@@ -481,6 +493,7 @@ object Hub {
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setAutoCancel(true)
             .setContentIntent(pi)
+        actions.forEach { b.addAction(it) }
         photos[title]?.let { b.setLargeIcon(it) }
         runCatching { app.getSystemService(NotificationManager::class.java).notify(id, b.build()) } // refusé si notifications coupées
     }

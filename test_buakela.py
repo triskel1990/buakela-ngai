@@ -274,6 +274,12 @@ qk = queue.Queue()
 kev = Client("127.0.0.1", relay.port, "Kevin", qk.put)
 time.sleep(1.2)
 assert kev.ka_ok, "le serveur ne répond pas aux battements"
+s2 = socket.create_connection(("127.0.0.1", relay.port))  # téléphone en veille : c'est le serveur qui relance
+transfert.send_json(s2, {"t": "hello", "nick": "veille"})
+s2.settimeout(5)
+f2 = s2.makefile("rb")
+assert any(b'"q"' in f2.readline() for _ in range(10)), "le serveur ne relance pas les clients"
+s2.close()
 dead = socket.create_server(("127.0.0.1", 0))
 
 

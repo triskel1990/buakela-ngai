@@ -112,7 +112,11 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
                 lastRx = System.currentTimeMillis()
                 val m = runCatching { JSONObject(line) }.getOrNull() ?: continue
                 val t = m.optString("t")
-                if (t == "ka") { kaOk = true; continue }
+                if (t == "ka") {  // relance du serveur (q) : le message a réveillé le téléphone, on répond tout de suite
+                    kaOk = true
+                    if (m.has("q")) runCatching { send(JSONObject().put("t", "ka")) }
+                    continue
+                }
                 if (t !in NET_TYPES) continue
                 val id = m.optString("id")
                 if (m.has("id") && !ID_RE.matches(id)) continue

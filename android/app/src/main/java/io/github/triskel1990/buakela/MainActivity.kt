@@ -119,7 +119,20 @@ class MainActivity : Activity() {
     private fun startConnection() {
         startForegroundService(Intent(this, BuakelaService::class.java))
         Hub.start(this)
+        askBatteryOnce()
         render()
+    }
+
+    /** Sans cette exception, Android coupe le réseau de l'appli en veille : on disparaît de « En ligne ». */
+    @android.annotation.SuppressLint("BatteryLife")
+    private fun askBatteryOnce() {
+        val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (pm.isIgnoringBatteryOptimizations(packageName) || prefs.getBoolean("askedBattery", false)) return
+        prefs.edit().putBoolean("askedBattery", true).apply()
+        runCatching {
+            startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
+        }
     }
 
     override fun onResume() {
