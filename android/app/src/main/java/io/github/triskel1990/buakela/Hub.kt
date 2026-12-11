@@ -84,6 +84,7 @@ object Hub {
         nm.createNotificationChannel(NotificationChannel(CH_SERVICE, "Connexion", NotificationManager.IMPORTANCE_MIN))
         myAvatar?.let { decodeAvatar(it) }?.let { photos[nick] = it }
         loadJobs()
+        updateLocks()
         Thread({ connectLoop() }, "buakela-connexion").apply { isDaemon = true }.start()
         Thread({ while (true) { checkUpdate(); Thread.sleep(UPDATE_EVERY_MS) } }, "buakela-maj").apply { isDaemon = true }.start()
     }
@@ -269,7 +270,7 @@ object Hub {
     private fun tryResume(m: JSONObject): Boolean {
         val fid = m.optString("fid").takeIf { FID_RE.matches(it) } ?: return false
         val e = inbox().optJSONObject(fid) ?: return false
-        if (e.optString("from") != m.optString("from") || e.optLong("size") != m.optLong("size")) return false
+        if (e.optLong("size") != m.optLong("size")) return false  // l'identifiant secret suffit : le pseudo peut changer
         val uri = Uri.parse(e.optString("uri"))
         val have = runCatching { app.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: return false
         if (have < 0 || have > m.optLong("size")) return false
@@ -284,19 +285,16 @@ object Hub {
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
 
-    /** Pendant un transfert : processeur et Wi-Fi restent éveillés même écran éteint. */
+    /** Tant que l'appli tourne : processeur et Wi-Fi restent éveillés, sinon Android coupe la connexion en veille
+     *  et on disparaît d'« En ligne ». Coûte un peu de batterie : c'est le prix pour rester joignable. */
+    @android.annotation.SuppressLint("WakelockTimeout")
     private fun updateLocks() {
-        val busy = transfers.values.any { it.state == "run" }  // une offre sans réponse ne garde pas le Wi-Fi éveillé
-        if (busy && wake == null) {
-            wake = app.getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "buakela:transfert").apply { acquire(6 * 3600_000L) }
-            @Suppress("DEPRECATION")
-            wifi = (app.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "buakela:transfert").apply { acquire() }
-        } else if (!busy && wake != null) {
-            runCatching { wake?.release() }; runCatching { wifi?.release() }
-            wake = null; wifi = null
-        }
+        if (wake != null) return
+        wake = app.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "buakela:connexion").apply { acquire() }
+        @Suppress("DEPRECATION")
+        wifi = (app.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "buakela:connexion").apply { acquire() }
     }
 
     private fun progress(m: JSONObject) {

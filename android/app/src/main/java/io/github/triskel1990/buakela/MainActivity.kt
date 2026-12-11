@@ -130,6 +130,11 @@ class MainActivity : Activity() {
         val pm = getSystemService(android.os.PowerManager::class.java)
         if (pm.isIgnoringBatteryOptimizations(packageName) || prefs.getBoolean("askedBattery", false)) return
         prefs.edit().putBoolean("askedBattery", true).apply()
+        askBattery()
+    }
+
+    @android.annotation.SuppressLint("BatteryLife")
+    private fun askBattery() {
         runCatching {
             startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
         }
@@ -208,6 +213,13 @@ class MainActivity : Activity() {
             col.addView(text("Nouvelle version ${Hub.updateTag} — toucher pour l'installer", 14f, Color.WHITE, true).apply {
                 background = rounded(ACCENT, 10); setPadding(px(14), px(10), px(14), px(10))
                 setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(8)) })
+        }
+        if (!getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) {
+            // sans cette exception Android coupe le réseau en veille : on disparaît d'« En ligne »
+            col.addView(text("⚠ Pour rester en ligne écran éteint : toucher ici puis « Autoriser »", 14f, Color.WHITE, true).apply {
+                background = rounded(ERR, 10); setPadding(px(14), px(10), px(14), px(10))
+                setOnClickListener { askBattery() }
             }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(8)) })
         }
         col.addView(text("EN LIGNE", 12f, MUTED, true).apply { setPadding(px(16), px(6), px(16), px(6)) })

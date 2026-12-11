@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -16,7 +17,8 @@ import notify
 import store
 import update
 from transfert import (CONFIG, ID_RE, PORT, REPUBLISH_EVERY, Client, human, lookup_address, parse_addr,
-                       is_dangerous, register_startup, safe_file_name, server_id, server_running, start_background_server)
+                       is_dangerous, local_server_info, register_startup, safe_file_name, server_id, server_running,
+                       start_background_server)
 
 APP = "BUAKELA NGAI"
 SIGNATURE = "Créé par The King 3"
@@ -416,9 +418,22 @@ class App:
 
     def watch_server(self):
         if self.cfg.get("host"):
-            threading.Thread(target=lambda: None if server_running() else start_background_server(),
-                             daemon=True).start()
+            threading.Thread(target=self._ensure_server, daemon=True).start()
         self.root.after(SERVER_WATCH_MS, self.watch_server)
+
+    @staticmethod
+    def _ensure_server():
+        """Relance le serveur de ce PC s'il est arrêté, ou s'il tourne encore avec une ancienne version."""
+        info = local_server_info()
+        if info and info.get("v") != update.VERSION and isinstance(info.get("pid"), int):
+            try:
+                os.kill(info["pid"], signal.SIGTERM)
+            except OSError:
+                return
+            time.sleep(2)
+        # shortcut: un serveur ≤ 1.4.3 ne donne pas son pid, il reste jusqu'au prochain redémarrage du PC
+        if not server_running():
+            start_background_server()
 
     @staticmethod
     def host_target():
@@ -906,8 +921,8 @@ class App:
             return
         fid = m.get("fid") if isinstance(m.get("fid"), str) and ID_RE.fullmatch(m["fid"]) else None
         entry = self.inbox.get(fid) if fid else None
-        if entry and entry.get("from") == m["from"] and entry.get("size") == size \
-                and os.path.exists(entry["path"] + ".part"):
+        if entry and entry.get("size") == size and os.path.exists(entry["path"] + ".part"):
+            # l'identifiant secret suffit : le pseudo de l'expéditeur peut changer (« Mon phone (2) »)
             # même fichier (identifiant secret), déjà accepté : reprise sans redemander, même des jours après
             self.add_row(m["id"], f"← {m['from']} : {name} ({human(size)}) — reprise")
             try:

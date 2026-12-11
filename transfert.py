@@ -16,6 +16,8 @@ import threading
 import time
 import unicodedata
 import urllib.request
+
+from update import VERSION
 import uuid
 from pathlib import Path
 
@@ -212,7 +214,7 @@ class Relay:
             self._data(conn, first)
         elif first.get("t") == "ping":  # "un serveur BUAKELA tourne-t-il ici ?"
             try:
-                send_json(conn, {"t": "pong", "id": INSTANCE})
+                send_json(conn, {"t": "pong", "id": INSTANCE, "v": VERSION, "pid": os.getpid()})
             except OSError:
                 pass
             conn.close()
@@ -400,6 +402,7 @@ class Client:
         self.wlock = threading.Lock()
         self.pending = {}  # id -> chemin du fichier proposé
         self.signals = {}  # id -> file des messages p2p/relay d'un transfert reçu
+        self.receiving, self.part_locks = {}, {}  # chemin -> réception en cours / verrou du .part
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         send_json(self.sock, {"t": "hello", "nick": nick, **({"dev": dev} if dev else {})}, self.wlock)
         self.nick = nick
@@ -499,17 +502,26 @@ class Client:
 
     def accept(self, offer, save_path):
         """Reçoit dans un thread. Si un .part d'un envoi coupé existe, on reprend à sa taille."""
+        q = queue.Queue()
+        self.signals[offer["id"]] = q
+        threading.Thread(target=self._recv_flow, args=(offer, save_path, q), daemon=True).start()
+
+    def _recv_flow(self, offer, save_path, q):
+        """Annonce nos adresses directes ; l'expéditeur répond "p2p" (direct) ou "relay" (serveur)."""
+        old = self.receiving.get(save_path)
+        if old is not None:  # coupure sans fermeture (Wi-Fi coupé) : l'ancienne réception attend encore, on l'arrête
+            try:
+                old.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        with self.part_locks.setdefault(save_path, threading.Lock()):  # jamais deux écritures dans le même .part
+            self._recv_locked(offer, save_path, q)
+
+    def _recv_locked(self, offer, save_path, q):
         part = save_path + ".part"
         offset = os.path.getsize(part) if os.path.exists(part) else 0
         if offset > int(offer["size"]):
             offset = 0
-        q = queue.Queue()
-        self.signals[offer["id"]] = q
-        threading.Thread(target=self._recv_flow, args=(offer, save_path, offset, q),
-                         daemon=True).start()
-
-    def _recv_flow(self, offer, save_path, offset, q):
-        """Annonce nos adresses directes ; l'expéditeur répond "p2p" (direct) ou "relay" (serveur)."""
         oid, total, sock = offer["id"], int(offer["size"]), None
         try:
             cands = []
@@ -526,7 +538,13 @@ class Client:
                     msg = q.get(timeout=PAIR_TIMEOUT)  # l'expéditeur va annoncer le repli
             if msg["t"] != "relay":
                 raise ConnectionError("négociation impossible")
-            self._recv_file(self._data_sock(oid, "recv"), offer, save_path, offset)
+            d = self._data_sock(oid, "recv")
+            self.receiving[save_path] = d
+            try:
+                self._recv_file(d, offer, save_path, offset)
+            finally:
+                if self.receiving.get(save_path) is d:
+                    self.receiving.pop(save_path, None)
         except (OSError, queue.Empty) as e:
             self._progress(oid, offset, total, "fail", str(e) or "délai dépassé")
         finally:
@@ -693,6 +711,18 @@ def run_tunnel(port, log):
         except OSError as e:
             log(f"Tunnel impossible (OpenSSH installé ?) : {e}")
         time.sleep(TUNNEL_RETRY)
+
+
+def local_server_info(port=PORT):
+    """Version et processus du serveur de CE PC (pour le relancer après une mise à jour)."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+            s.settimeout(3)
+            send_json(s, {"t": "ping"})
+            r = read_line_raw(s)
+            return r if r.get("t") == "pong" else None
+    except (OSError, ValueError):
+        return None
 
 
 def server_id(host, port, timeout=8):
