@@ -1,9 +1,11 @@
 """Notifications : son, petite fenêtre en bas à droite, icône près de l'horloge, une seule fenêtre ouverte."""
 import ctypes
-import ctypes.wintypes
 import math
 import os
+import shutil
 import socket
+import subprocess
+import sys
 import struct
 import tempfile
 import threading
@@ -38,24 +40,29 @@ def _make_sound():
 
 
 def play_sound():
-    if not winsound:
-        return
     try:
         if not os.path.exists(SOUND):
             _make_sound()
-        winsound.PlaySound(SOUND, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        if winsound:
+            winsound.PlaySound(SOUND, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            return
+        player = shutil.which("paplay") or shutil.which("aplay")  # Linux (PulseAudio / ALSA)
+        if player:
+            subprocess.Popen([player, SOUND], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, RuntimeError):
         pass  # pas de carte son : la notification visuelle suffit
 
 
 def _work_area(root):
     """Coin bas-droit de l'écran, au-dessus de la barre des tâches."""
-    try:
-        r = ctypes.wintypes.RECT()
-        if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):  # SPI_GETWORKAREA
-            return r.right, r.bottom
-    except (AttributeError, OSError):
-        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes.wintypes
+            r = ctypes.wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):  # SPI_GETWORKAREA
+                return r.right, r.bottom
+        except (AttributeError, OSError, ValueError):
+            pass
     return root.winfo_screenwidth(), root.winfo_screenheight() - 48
 
 

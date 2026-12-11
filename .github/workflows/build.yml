@@ -1,0 +1,59 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Paquets Linux (tk, écran virtuel)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tk xvfb openssh-client
+      - run: python -m pip install aioquic cryptography pillow pystray
+      - name: Tests (serveur, messagerie, photos, transferts, mode direct)
+        run: python test_buakela.py
+      - name: Capture de la fenêtre sous Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -s "-screen 0 1280x800x24" python ci_shot.py linux-gui.png
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: linux-gui
+          path: linux-gui.png
+
+  linux-binary:
+    needs: test
+    if: github.event_name == 'release'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update && sudo apt-get install -y tk
+      - run: python -m pip install aioquic cryptography pillow pystray pyinstaller
+      - name: Construire le programme Linux
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed --name BUAKELA-NGAI-linux
+          --add-data "assets:assets" --collect-binaries aioquic --collect-binaries pylsqpack
+          --hidden-import pystray._xorg transfert.py
+      - name: Ajouter à la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/BUAKELA-NGAI-linux --clobber

@@ -11,7 +11,7 @@ VERSION = "1.2.4"
 REPO = "triskel1990/buakela-ngai"  # "compte/depot" GitHub ; vide = mises à jour désactivées
 # Nom du fichier dans la Release. Volontairement différent de celui de la v1.1.0 : l'installateur de la v1.1.0
 # ne remplace pas bien l'exe, il ne doit donc jamais trouver de mise à jour (installer la v1.2.0 à la main une fois).
-ASSETS = ("BUAKELA-NGAI.exe",)
+ASSETS = ("BUAKELA-NGAI.exe",) if sys.platform == "win32" else ("BUAKELA-NGAI-linux",)
 ATTEMPT_FILE = os.path.join(os.path.expanduser("~"), ".buakela_ngai_update.json")
 RETRY_SAME_AFTER = 6 * 3600  # une version déjà tentée n'est pas retéléchargée avant 6 h (pas de boucle)
 API = "https://api.github.com/repos/{}/releases/latest"
@@ -68,10 +68,14 @@ def install(url, tag=""):
     with urllib.request.urlopen(url, timeout=60) as r, open(new, "wb") as f:
         while chunk := r.read(1 << 20):
             f.write(chunk)
+    magic = b"MZ" if sys.platform == "win32" else b"\x7fELF"
     with open(new, "rb") as f:
-        if f.read(2) != b"MZ" or os.path.getsize(new) < 1_000_000:  # pas un exe Windows : on n'installe rien
+        if not f.read(len(magic)) == magic or os.path.getsize(new) < 1_000_000:  # pas un programme : on n'installe rien
             os.remove(new)
             raise OSError("fichier de mise à jour invalide")
+    if sys.platform != "win32":
+        _install_linux(exe, new)
+        return
     bat = os.path.join(tempfile.gettempdir(), "buakela_update.bat")
     name = os.path.basename(exe)
     with open(bat, "w", encoding="mbcs") as f:
@@ -91,3 +95,21 @@ del "%~f0"
 """)
     subprocess.Popen(["cmd", "/c", bat], creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
                      close_fds=True)
+
+
+def _install_linux(exe, new):
+    """Linux : on peut remplacer un programme en cours d'exécution. On ferme ensuite toutes les copies
+    (fenêtre + serveur) et on relance la fenêtre, qui relance le serveur sur le PC serveur."""
+    os.chmod(new, 0o755)
+    os.replace(new, exe)
+    script = os.path.join(tempfile.gettempdir(), "buakela_update.sh")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(f"""#!/bin/sh
+sleep 2
+pkill -f '{exe}'
+sleep 1
+nohup '{exe}' >/dev/null 2>&1 &
+rm -f "$0"
+""")
+    subprocess.Popen(["/bin/sh", script], start_new_session=True, close_fds=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

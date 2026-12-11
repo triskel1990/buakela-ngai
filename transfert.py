@@ -563,14 +563,24 @@ def _self_cmd():
 
 
 def start_background_server():
+    kw = ({"creationflags": subprocess.DETACHED_PROCESS} if sys.platform == "win32"
+          else {"start_new_session": True})  # Linux : le serveur survit à la fermeture de la fenêtre
     subprocess.Popen(_self_cmd(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, close_fds=True,
-                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+                     stderr=subprocess.DEVNULL, close_fds=True, **kw)
 
 
 def register_startup(name="BUAKELA NGAI", args=("--server",)):
     """Lancement à chaque démarrage de Windows (seulement pour le .exe) : le serveur, ou la fenêtre cachée."""
     if not getattr(sys, "frozen", False):
+        return
+    if sys.platform != "win32":  # Linux : démarrage automatique de la session graphique
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+        d = Path.home() / ".config" / "autostart"
+        d.mkdir(parents=True, exist_ok=True)
+        cmd = " ".join(f'"{a}"' for a in [sys.executable, *args])
+        (d / f"{slug}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName={name}\nExec={cmd}\nX-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8")
         return
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",

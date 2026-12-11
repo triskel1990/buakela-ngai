@@ -191,6 +191,8 @@ class ChatView(tk.Frame):
         self.msgs, self.placeholder = [], ""
         self.cv.bind("<Configure>", lambda _: self.redraw())
         self.cv.bind("<MouseWheel>", lambda e: self.cv.yview_scroll(-e.delta // 120, "units"))
+        self.cv.bind("<Button-4>", lambda _: self.cv.yview_scroll(-3, "units"))  # molette sous Linux
+        self.cv.bind("<Button-5>", lambda _: self.cv.yview_scroll(3, "units"))
 
     def show(self, msgs, placeholder=""):
         self.msgs, self.placeholder = msgs, placeholder
@@ -237,6 +239,8 @@ class ScrollList(tk.Frame):
         self.inner.bind("<Configure>", lambda _: self.cv.configure(scrollregion=self.cv.bbox("all")))
         self.cv.bind("<Configure>", lambda e: self.cv.itemconfigure(win, width=e.width))
         self.cv.bind("<MouseWheel>", lambda e: self.cv.yview_scroll(-e.delta // 120, "units"))
+        self.cv.bind("<Button-4>", lambda _: self.cv.yview_scroll(-3, "units"))
+        self.cv.bind("<Button-5>", lambda _: self.cv.yview_scroll(3, "units"))
         sb.pack(side="right", fill="y")
         self.cv.pack(side="left", fill="both", expand=True)
 
@@ -574,6 +578,13 @@ class App:
 
     def start_tray(self):
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+        if sys.platform != "win32":
+            # shortcut: Linux = la croix réduit la fenêtre (l'icône près de l'horloge n'existe pas sur tous les bureaux, GNOME surtout) ; ajouter AppIndicator plus tard
+            try:
+                register_startup("BUAKELA NGAI (fenêtre)", ("--tray",))
+            except OSError:
+                pass
+            return
         try:
             self.tray = notify.Tray(resource("logo.png"), lambda: self.q.put({"t": "tray_open"}),
                                     lambda: self.q.put({"t": "quit"}))
@@ -758,5 +769,7 @@ def main():
         return
     if not hidden:
         root.deiconify()
+    elif sys.platform != "win32":
+        root.iconify()  # Linux : pas d'icône près de l'horloge, on démarre réduit dans la barre des tâches
     App(root, cfg, q)  # la file reçoit aussi les « montre-toi » d'une 2e fenêtre lancée
     root.mainloop()
