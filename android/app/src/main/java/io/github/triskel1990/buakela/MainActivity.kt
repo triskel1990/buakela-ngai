@@ -1,0 +1,364 @@
+package io.github.triskel1990.buakela
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import org.json.JSONObject
+
+private const val BG = 0xFF0D0E12.toInt()
+private const val PANEL = 0xFF15161D.toInt()
+private const val CARD = 0xFF1C1E27.toInt()
+private const val ACCENT = 0xFF7B6CFF.toInt()
+private const val BUBBLE = 0xFF2B2545.toInt()
+private const val TEXT = 0xFFF2F3F7.toInt()
+private const val MUTED = 0xFF9AA0AE.toInt()
+private const val OK = 0xFF2FBF71.toInt()
+private const val ERR = 0xFFD9534F.toInt()
+private const val BADGE = 0xFFE5484D.toInt()
+private val PALETTE = intArrayOf(0xFF7B6CFF.toInt(), 0xFF5B8CFF.toInt(), 0xFF2FBF71.toInt(), 0xFFE0A030.toInt(),
+    0xFFD9534F.toInt(), 0xFF2F9BC9.toInt(), 0xFFC86BFA.toInt())
+private const val PICK_FILE = 1
+private const val PICK_PHOTO = 2
+
+/** Rond : photo, ou couleur + initiale (mêmes couleurs que la version PC). */
+class AvatarView(ctx: Context, private val sizeDp: Int) : View(ctx) {
+    var nick = ""
+    var photo: Bitmap? = null
+    var online = false
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onMeasure(w: Int, h: Int) {
+        val s = (sizeDp * resources.displayMetrics.density).toInt()
+        setMeasuredDimension(s, s)
+    }
+
+    override fun onDraw(c: Canvas) {
+        val s = width.toFloat()
+        val bmp = photo
+        p.shader = null
+        if (bmp != null) {
+            p.shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                setLocalMatrix(Matrix().apply { setScale(s / bmp.width, s / bmp.height) })
+            }
+            c.drawCircle(s / 2, s / 2, s / 2, p)
+            p.shader = null
+        } else {
+            p.color = PALETTE[nick.sumOf { it.code } % PALETTE.size]
+            c.drawCircle(s / 2, s / 2, s / 2, p)
+            p.color = Color.WHITE
+            p.textSize = s * 0.42f
+            p.typeface = Typeface.DEFAULT_BOLD
+            p.textAlign = Paint.Align.CENTER
+            c.drawText((nick.take(1).ifEmpty { "?" }).uppercase(), s / 2, s / 2 - (p.descent() + p.ascent()) / 2, p)
+        }
+        if (online) {
+            val r = s * 0.15f
+            p.color = PANEL
+            c.drawCircle(s - r, s - r, r + 2, p)
+            p.color = OK
+            c.drawCircle(s - r, s - r, r, p)
+        }
+    }
+}
+
+class MainActivity : Activity() {
+    private var chatWith: String? = null
+    private lateinit var root: FrameLayout
+    private val dp get() = resources.displayMetrics.density
+    private fun px(v: Int) = (v * dp).toInt()
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
+        root = FrameLayout(this).apply { setBackgroundColor(BG) }
+        setContentView(root)
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        Hub.app = applicationContext
+        if (Hub.nick.isBlank()) showSetup() else startConnection()
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(i: Intent?) {
+        val who = i?.getStringExtra("chat") ?: return
+        if (Hub.nick.isNotBlank()) openChat(who)
+    }
+
+    private fun startConnection() {
+        startForegroundService(Intent(this, BuakelaService::class.java))
+        Hub.start(this)
+        render()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Hub.ui = { render() }
+        Hub.askOffer = { askOffer(it) }
+        Hub.visibleChat = chatWith
+        Hub.offers.values.toList().forEach { askOffer(it) } // propositions arrivées pendant que l'app était cachée
+        render()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Hub.ui = null
+        Hub.askOffer = null
+        Hub.visibleChat = null
+    }
+
+    @Deprecated("API Activity")
+    override fun onBackPressed() {
+        if (chatWith != null) {
+            chatWith = null
+            Hub.visibleChat = null
+            render()
+        } else moveTaskToBack(true) // reste connecté en arrière-plan
+    }
+
+    // ---------------------------------------------------------------- écrans
+    private fun render() {
+        if (Hub.nick.isBlank()) return
+        val who = chatWith
+        root.removeAllViews()
+        root.addView(if (who == null) peopleScreen() else chatScreen(who))
+    }
+
+    private fun text(s: String, size: Float = 15f, color: Int = TEXT, bold: Boolean = false) = TextView(this).apply {
+        text = s; textSize = size; setTextColor(color)
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun rounded(color: Int, radiusDp: Int) = GradientDrawable().apply { setColor(color); cornerRadius = radiusDp * dp }
+
+    private fun button(s: String, accent: Boolean, onClick: () -> Unit) = Button(this).apply {
+        text = s; isAllCaps = false; setTextColor(Color.WHITE); textSize = 14f
+        background = rounded(if (accent) ACCENT else CARD, 10)
+        setPadding(px(14), px(8), px(14), px(8))
+        setOnClickListener { onClick() }
+    }
+
+    private fun header(): View = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(px(16), px(14), px(16), px(12))
+        addView(ImageView(context).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams(px(34), px(34)))
+        addView(text("  BUAKELA ", 19f, TEXT, true))
+        addView(text("NGAI", 19f, ACCENT, true), LinearLayout.LayoutParams(0, -2, 1f))
+        addView(AvatarView(context, 36).apply {
+            nick = Hub.myNick.ifEmpty { Hub.nick }; photo = Hub.photos[Hub.nick]
+            setOnClickListener { showSetup() }
+        })
+    }
+
+    private fun peopleScreen(): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(header())
+        col.addView(text("● " + Hub.status, 13f, if (Hub.client != null) OK else ERR).apply { setPadding(px(16), 0, px(16), px(8)) })
+        Hub.updateUrl?.let { url ->
+            col.addView(text("Nouvelle version ${Hub.updateTag} — toucher pour l'installer", 14f, Color.WHITE, true).apply {
+                background = rounded(ACCENT, 10); setPadding(px(14), px(10), px(14), px(10))
+                setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(8)) })
+        }
+        col.addView(text("EN LIGNE", 12f, MUTED, true).apply { setPadding(px(16), px(6), px(16), px(6)) })
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (Hub.users.isEmpty()) list.addView(text("Personne d'autre en ligne pour l'instant.", 14f, MUTED).apply { setPadding(px(16), px(8), px(16), px(8)) })
+        for (n in Hub.users) list.addView(personRow(n))
+        val transfers = Hub.transfers.entries.toList().asReversed()
+        if (transfers.isNotEmpty()) {
+            list.addView(text("TRANSFERTS", 12f, MUTED, true).apply { setPadding(px(16), px(18), px(16), px(6)) })
+            for ((_, t) in transfers) list.addView(transferCard(t))
+        }
+        col.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        col.addView(text("Créé par The King 3 · 2026", 11f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, px(8), 0, px(10)) },
+            LinearLayout.LayoutParams(-1, -2))
+        return col
+    }
+
+    private fun personRow(n: String): View = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(px(16), px(10), px(16), px(10))
+        addView(AvatarView(context, 46).apply { nick = n; photo = Hub.photos[n]; online = true })
+        val u = Hub.unread[n] ?: 0
+        addView(text("  $n", 16f, TEXT, u > 0), LinearLayout.LayoutParams(0, -2, 1f))
+        if (u > 0) addView(text(if (u < 10) "$u" else "9+", 12f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER; background = rounded(BADGE, 12); minWidth = px(24); setPadding(px(7), px(2), px(7), px(2))
+        })
+        setOnClickListener { openChat(n) }
+    }
+
+    private fun transferCard(t: Transfer): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(CARD, 10)
+        setPadding(px(12), px(10), px(12), px(10))
+        addView(text(t.title, 13f, TEXT, true))
+        val pct = if (t.total > 0) (100 * t.done / t.total).toInt() else 0
+        addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; progress = if (t.state == "done") 100 else pct
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        })
+        val (label, color) = when (t.state) {
+            "run" -> "$pct % — ${human(t.done)} / ${human(t.total)} — via le serveur" to MUTED
+            "done" -> "terminé ✔ " + t.info to OK
+            "fail" -> "échec : " + t.info to ERR
+            else -> t.info to MUTED
+        }
+        addView(text(label, 12f, color))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(8)) }
+    }
+
+    private fun openChat(n: String) {
+        chatWith = n
+        Hub.visibleChat = n
+        Hub.unread[n] = 0
+        render()
+    }
+
+    private fun chatScreen(n: String): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(10), px(12), px(16), px(12))
+            setBackgroundColor(PANEL)
+            addView(text("‹", 30f, TEXT).apply { setPadding(px(6), 0, px(12), 0); setOnClickListener { onBackPressed() } })
+            addView(AvatarView(context, 40).apply { nick = n; photo = Hub.photos[n]; online = n in Hub.users })
+            addView(text("  $n" + if (n in Hub.users) "" else "  (hors ligne)", 17f, TEXT, true))
+        })
+        val msgs = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(10), px(10), px(10), px(10)) }
+        val list = Hub.chats[n].orEmpty()
+        if (list.isEmpty()) msgs.addView(text("Écrivez votre premier message à $n.", 14f, MUTED).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(-1, -2))
+        for (m in list) msgs.addView(bubble(m))
+        val scroll = ScrollView(this).apply { addView(msgs) }
+        col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        val input = EditText(this).apply {
+            hint = "Message"; setHintTextColor(MUTED); setTextColor(TEXT); background = rounded(CARD, 20)
+            setPadding(px(14), px(10), px(14), px(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_ACTION_SEND
+        }
+        val send = {
+            val s = input.text.toString().trim()
+            if (s.isNotEmpty() && n in Hub.users && Hub.sendChat(n, s)) input.setText("")
+        }
+        input.setOnEditorActionListener { _, _, _ -> send(); true }
+        col.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(8), px(8), px(8), px(10))
+            addView(button("📎", false) {
+                if (n in Hub.users) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_FILE)
+            })
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(px(8), 0, px(8), 0) })
+            addView(button("Envoyer", true) { send() })
+        })
+        return col
+    }
+
+    private fun bubble(m: Msg): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (m.mine == null) {
+            box.addView(text(m.text, 12f, MUTED).apply { gravity = Gravity.CENTER; setTypeface(typeface, Typeface.ITALIC) },
+                LinearLayout.LayoutParams(-1, -2))
+        } else {
+            box.gravity = if (m.mine) Gravity.END else Gravity.START
+            box.addView(text(m.text, 15f, if (m.mine) Color.WHITE else TEXT).apply {
+                background = rounded(if (m.mine) ACCENT else BUBBLE, 16)
+                setPadding(px(12), px(8), px(12), px(8))
+                maxWidth = (resources.displayMetrics.widthPixels * 0.75).toInt()
+                setTextIsSelectable(true)
+            })
+            box.addView(text(m.time, 10f, MUTED))
+        }
+        box.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(4), 0, px(4)) }
+        return box
+    }
+
+    private fun showSetup() {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(24), px(40), px(24), px(24)) }
+        col.addView(text("BUAKELA NGAI", 26f, ACCENT, true))
+        col.addView(text("Envoi de fichiers et messagerie", 14f, MUTED).apply { setPadding(0, 0, 0, px(24)) })
+        col.addView(text("Votre pseudo", 14f))
+        val nickIn = EditText(this).apply {
+            setText(Hub.nick); setTextColor(TEXT); background = rounded(CARD, 10); setPadding(px(12), px(10), px(12), px(10))
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        col.addView(nickIn, LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(6), 0, px(20)) })
+        col.addView(text("Photo de profil", 14f))
+        val av = AvatarView(this, 80).apply { nick = Hub.nick.ifEmpty { "?" }; photo = Hub.photos[Hub.nick] }
+        col.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, px(8), 0, px(24))
+            addView(av)
+            addView(button("Choisir une photo…", false) {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), PICK_PHOTO)
+            }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(px(16), 0, px(8), 0) })
+            addView(button("Retirer", false) { Hub.setMyPhoto(null); av.photo = null; av.invalidate() })
+        })
+        col.addView(button("Valider", true) {
+            val n = nickIn.text.toString().trim().take(32)
+            if (n.isEmpty()) return@button
+            val first = Hub.nick.isBlank()
+            Hub.saveNick(n)
+            if (first) startConnection() else render()
+        }, LinearLayout.LayoutParams(-1, -2))
+        col.addView(text("Créé par The King 3", 11f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, px(20), 0, 0) },
+            LinearLayout.LayoutParams(-1, -2))
+        root.removeAllViews()
+        root.addView(ScrollView(this).apply { addView(col) })
+    }
+
+    private fun askOffer(m: JSONObject) {
+        val id = m.optString("id")
+        if (!Hub.offers.containsKey(id)) return
+        AlertDialog.Builder(this)
+            .setTitle("Fichier de ${m.optString("from")}")
+            .setMessage("${m.optString("from")} veut vous envoyer :\n\n${Hub.safeName(m)} (${human(m.optLong("size"))})\n\nAccepter ?")
+            .setPositiveButton("Accepter") { _, _ -> Hub.answerOffer(m, true) }
+            .setNegativeButton("Refuser") { _, _ -> Hub.answerOffer(m, false) }
+            .setCancelable(false)
+            .show()
+    }
+
+    @Deprecated("API Activity")
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        val uri = data?.data ?: return
+        if (res != RESULT_OK) return
+        when (req) {
+            PICK_FILE -> chatWith?.let { Hub.sendFile(it, uri) }
+            PICK_PHOTO -> { Hub.setMyPhoto(uri); showSetup() }
+        }
+    }
+}

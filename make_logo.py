@@ -40,4 +40,8 @@ if __name__ == "__main__":
     big.resize((512, 512), Image.LANCZOS).save(OUT / "logo.png")
     big.resize((36, 36), Image.LANCZOS).save(OUT / "logo_36.png")  # en-tête de la fenêtre
     big.resize((256, 256), Image.LANCZOS).save(OUT / "logo.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    print("assets/logo.png + assets/logo.ico")
+    res = Path(__file__).parent / "android" / "app" / "src" / "main" / "res"
+    for name, px in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
+        (res / f"mipmap-{name}").mkdir(parents=True, exist_ok=True)
+        big.resize((px, px), Image.LANCZOS).save(res / f"mipmap-{name}" / "ic_launcher.png")
+    print("assets/logo.png + assets/logo.ico + icônes Android")
