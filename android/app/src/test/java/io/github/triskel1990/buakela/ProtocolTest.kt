@@ -65,6 +65,16 @@ class ProtocolTest {
         waitFor(qb) { it.optString("t") == "progress" && it.optString("state") == "done" }
         assertArrayEquals(data, sink.toByteArray())
 
+        // reprise après coupure : B a déjà le premier million d'octets, il ne reçoit que la suite
+        val fid = "a".repeat(32)
+        val idR = a.offer(Outgoing("android-B", "reprise.bin", data.size.toLong()) { ByteArrayInputStream(data) }, fid)
+        val offR = waitFor(qb) { it.optString("t") == "offer" && it.optString("id") == idR }
+        assertEquals(fid, offR.getString("fid"))
+        val sinkR = ByteArrayOutputStream().apply { write(data, 0, 1_000_000) }
+        b.accept(offR, 1_000_000) { sinkR }
+        assertEquals("done", waitFor(qb) { it.optString("t") == "progress" && it.optString("id") == idR && it.optString("state") != "run" }.getString("state"))
+        assertArrayEquals(data, sinkR.toByteArray())
+
         // refus
         val id2 = a.offer(Outgoing("android-B", "non.bin", 10) { ByteArrayInputStream(ByteArray(10)) })
         val off2 = waitFor(qb) { it.optString("t") == "offer" && it.optString("id") == id2 }

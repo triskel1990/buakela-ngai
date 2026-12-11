@@ -127,6 +127,7 @@ class MainActivity : Activity() {
         Hub.ui = { render() }
         Hub.askOffer = { askOffer(it) }
         Hub.visibleChat = chatWith
+        chatWith?.let { Hub.markSeen(it) }
         Hub.offers.values.toList().forEach { askOffer(it) } // propositions arrivées pendant que l'app était cachée
         render()
     }
@@ -175,6 +176,10 @@ class MainActivity : Activity() {
         addView(ImageView(context).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams(px(34), px(34)))
         addView(text("  BUAKELA ", 19f, TEXT, true))
         addView(text("NGAI", 19f, ACCENT, true), LinearLayout.LayoutParams(0, -2, 1f))
+        addView(text("⟳", 24f, ACCENT, true).apply {  // Actualiser : nouvelle connexion, nouvelle liste
+            setPadding(px(8), 0, px(14), 0)
+            setOnClickListener { Hub.status = "Actualisation…"; Hub.reconnect(); render() }
+        })
         addView(AvatarView(context, 36).apply {
             nick = Hub.myNick.ifEmpty { Hub.nick }; photo = Hub.photos[Hub.nick]
             setOnClickListener { showSetup() }
@@ -192,18 +197,66 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(8)) })
         }
         col.addView(text("EN LIGNE", 12f, MUTED, true).apply { setPadding(px(16), px(6), px(16), px(6)) })
+        // Recherche par surnom : le même champ est gardé d'un rafraîchissement à l'autre (texte + clavier).
+        val box = searchBox ?: EditText(this).apply {
+            hint = "🔍 Rechercher un surnom"; setHintTextColor(MUTED); setTextColor(TEXT); textSize = 14f
+            background = rounded(CARD, 10); setPadding(px(12), px(8), px(12), px(8)); isSingleLine = true
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) { fillPeople() }
+            })
+        }.also { searchBox = it }
+        val hadFocus = box.hasFocus()
+        (box.parent as? ViewGroup)?.removeView(box)
+        col.addView(box, LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(6)) })
+        if (hadFocus) box.requestFocus()
+        val view = if (Hub.friends.isEmpty()) "all" else Hub.view
+        col.addView(LinearLayout(this).apply {
+            setPadding(px(12), 0, px(12), px(6))
+            for ((key, label) in listOf("friends" to "★ Amis", "all" to "Tout le monde")) {
+                addView(text(label, 14f, if (key == view) Color.WHITE else MUTED, true).apply {
+                    gravity = Gravity.CENTER; setPadding(0, px(8), 0, px(8))
+                    background = rounded(if (key == view) ACCENT else CARD, 10)
+                    setOnClickListener { Hub.view = key; render() }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(if (key == "all") px(6) else 0, 0, 0, 0) })
+            }
+        })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (Hub.users.isEmpty()) list.addView(text("Personne d'autre en ligne pour l'instant.", 14f, MUTED).apply { setPadding(px(16), px(8), px(16), px(8)) })
-        for (n in Hub.users) list.addView(personRow(n))
+        peopleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(peopleBox)
+        fillPeople()
         val transfers = Hub.transfers.entries.toList().asReversed()
         if (transfers.isNotEmpty()) {
-            list.addView(text("TRANSFERTS", 12f, MUTED, true).apply { setPadding(px(16), px(18), px(16), px(6)) })
-            for ((_, t) in transfers) list.addView(transferCard(t))
+            list.addView(LinearLayout(this).apply {
+                setPadding(px(16), px(18), px(16), px(6))
+                addView(text("TRANSFERTS", 12f, MUTED, true), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(text("🗑 Vider", 13f, ACCENT, true).apply { setOnClickListener { Hub.clearTransfers() } })
+            })
+            for ((k, t) in transfers) list.addView(transferCard(k, t))
         }
         col.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         col.addView(text("Créé par The King 3 · 2026", 11f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, px(8), 0, px(10)) },
             LinearLayout.LayoutParams(-1, -2))
         return col
+    }
+
+    private var searchBox: EditText? = null
+    private var peopleBox: LinearLayout? = null
+
+    private fun fillPeople() {
+        val box = peopleBox ?: return
+        box.removeAllViews()
+        val q = searchBox?.text?.toString().orEmpty()
+        val names = Hub.visibleUsers(q)
+        val msg = when {
+            names.isNotEmpty() -> if (Hub.friends.isEmpty()) "Astuce : touchez ☆ pour ajouter un ami." else null
+            q.isNotBlank() -> "Aucun surnom ne correspond."
+            Hub.users.isEmpty() -> "Personne d'autre en ligne pour l'instant."
+            else -> "Aucun ami en ligne. Passez sur « Tout le monde » et touchez ☆ pour ajouter un ami."
+        }
+        msg?.let { box.addView(text(it, 13f, MUTED).apply { setPadding(px(16), px(6), px(16), px(6)) }) }
+        for (n in names) box.addView(personRow(n))
     }
 
     private fun personRow(n: String): View = LinearLayout(this).apply {
@@ -215,21 +268,32 @@ class MainActivity : Activity() {
         if (u > 0) addView(text(if (u < 10) "$u" else "9+", 12f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER; background = rounded(BADGE, 12); minWidth = px(24); setPadding(px(7), px(2), px(7), px(2))
         })
+        val fr = n in Hub.friends
+        addView(text(if (fr) "★" else "☆", 24f, if (fr) ACCENT else MUTED).apply {
+            setPadding(px(14), 0, 0, 0)
+            setOnClickListener { Hub.toggleFriend(n); render() }
+        })
         setOnClickListener { openChat(n) }
     }
 
-    private fun transferCard(t: Transfer): View = LinearLayout(this).apply {
+    private fun transferCard(key: String, t: Transfer): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = rounded(CARD, 10)
         setPadding(px(12), px(10), px(12), px(10))
-        addView(text(t.title, 13f, TEXT, true))
+        addView(LinearLayout(context).apply {
+            addView(text(t.title, 13f, TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
+            if (Hub.isJob(key)) addView(text("✕", 18f, MUTED, true).apply {  // annuler cet envoi
+                setPadding(px(12), 0, 0, 0)
+                setOnClickListener { Hub.cancelJob(key) }
+            })
+        })
         val pct = if (t.total > 0) (100 * t.done / t.total).toInt() else 0
         addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = if (t.state == "done") 100 else pct
             progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
         })
         val (label, color) = when (t.state) {
-            "run" -> "$pct % — ${human(t.done)} / ${human(t.total)} — via le serveur" to MUTED
+            "run" -> "$pct % — ${human(t.done)} / ${human(t.total)}" + speedText(t) to MUTED
             "done" -> "terminé ✔ " + t.info to OK
             "fail" -> "échec : " + t.info to ERR
             else -> t.info to MUTED
@@ -238,10 +302,23 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(px(12), 0, px(12), px(8)) }
     }
 
+    /** Vitesse et temps restant : rapide si la connexion l'est, lent sinon. */
+    private fun speedText(t: Transfer): String {
+        if (t.speed <= 0) return " — via le serveur"
+        val left = ((t.total - t.done) / t.speed).toLong()
+        val eta = when {
+            left < 60 -> "$left s"
+            left < 3600 -> "${left / 60} min"
+            else -> "${left / 3600} h ${left % 3600 / 60} min"
+        }
+        return " — ${human(t.speed.toLong())}/s, reste $eta"
+    }
+
     private fun openChat(n: String) {
         chatWith = n
         Hub.visibleChat = n
         Hub.unread[n] = 0
+        Hub.markSeen(n)
         render()
     }
 
@@ -299,7 +376,8 @@ class MainActivity : Activity() {
                 maxWidth = (resources.displayMetrics.widthPixels * 0.75).toInt()
                 setTextIsSelectable(true)
             })
-            box.addView(text(m.time, 10f, MUTED))
+            val mark = if (m.mine) (if (m.seen) "  ✓✓ Vu" else "  ✓") else ""
+            box.addView(text(m.time + mark, 10f, if (m.seen) ACCENT else MUTED))
         }
         box.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(4), 0, px(4)) }
         return box
@@ -344,7 +422,9 @@ class MainActivity : Activity() {
         if (!Hub.offers.containsKey(id)) return
         AlertDialog.Builder(this)
             .setTitle("Fichier de ${m.optString("from")}")
-            .setMessage("${m.optString("from")} veut vous envoyer :\n\n${Hub.safeName(m)} (${human(m.optLong("size"))})\n\nAccepter ?")
+            .setMessage("${m.optString("from")} veut vous envoyer :\n\n${Hub.safeName(m)} (${human(m.optLong("size"))})" +
+                (if (Hub.isDangerous(Hub.safeName(m))) "\n\n⚠ C'est une APPLICATION ou un PROGRAMME. Ne l'installez que si vous connaissez et attendiez ce fichier." else "") +
+                "\n\nAccepter ?")
             .setPositiveButton("Accepter") { _, _ -> Hub.answerOffer(m, true) }
             .setNegativeButton("Refuser") { _, _ -> Hub.answerOffer(m, false) }
             .setCancelable(false)

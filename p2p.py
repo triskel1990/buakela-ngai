@@ -101,6 +101,9 @@ def valid_cands(raw):
             ip, port = str(ipaddress.IPv4Address(c[0])), int(c[1])
         except (ValueError, TypeError, IndexError):
             continue
+        a = ipaddress.IPv4Address(ip)
+        if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or a.is_reserved:
+            continue  # jamais vers la machine elle-même ou des adresses spéciales (sondage du réseau local)
         if 0 < port < 65536:
             out.append((ip, port))
     return out
@@ -109,6 +112,7 @@ def valid_cands(raw):
 def _punch(sock, cands, oid, deadline, stop):
     """Les deux côtés s'envoient des paquets jusqu'à s'entendre. Renvoie (adresse, 1er paquet QUIC ou None)."""
     tag, last = PUNCH + oid.encode(), 0.0
+    peers = {c[0] for c in cands}  # seules les adresses annoncées par le pair sont écoutées
     while time.time() < deadline:
         if stop():
             raise DirectUnavailable("annulé")
@@ -124,6 +128,8 @@ def _punch(sock, cands, oid, deadline, stop):
             data, addr = sock.recvfrom(65536)
         except (socket.timeout, OSError):
             continue
+        if addr[0] not in peers:
+            continue  # paquet d'un inconnu : ignoré (sinon il pourrait se faire passer pour le pair)
         if data == tag:
             for _ in range(3):
                 sock.sendto(tag, addr)

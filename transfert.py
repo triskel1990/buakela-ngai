@@ -9,10 +9,12 @@ import os
 import queue
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.request
 import uuid
 from pathlib import Path
@@ -22,6 +24,23 @@ import p2p
 PORT = 5050
 CHUNK = 256 * 1024
 PAIR_TIMEOUT = 60
+ACK_TIMEOUT = 120  # s : attente du OK du destinataire une fois tout envoyé
+# --- sécurité : tout ce qui arrive du réseau est borné et filtré
+MAX_LINE = 256 * 1024     # octets par message de contrôle (photo de profil comprise)
+MAX_CONNS = 300           # connexions simultanées au relais
+MAX_OFFERS = 2000         # offres en attente gardées par le relais
+HELLO_TIMEOUT = 15        # s pour se présenter, sinon on ferme
+SEND_TIMEOUT = 20         # s : un client qui ne lit plus est déconnecté (il ne bloque plus les autres)
+DATA_IDLE = 300           # s sans données de l'expéditeur : tuyau fermé
+KA_EVERY = 25             # s : petit signal « toujours là » (garde aussi la ligne ouverte à travers box et tunnel)
+KA_DEAD = 80              # s sans rien recevoir : connexion morte, on se reconnecte
+READ_POLL = 2             # s : le lecteur du client vérifie régulièrement si la connexion a été déclarée morte
+NAME_MAX = 255
+ID_RE = re.compile(r"[0-9a-f]{32}")
+# Types qu'un client accepte depuis le réseau. Les ordres locaux (update, retarget, quit…) n'en font pas partie :
+# un faux serveur ne peut donc pas déclencher de mise à jour ni rien lancer sur la machine.
+NET_TYPES = {"welcome", "users", "chat", "chat_gone", "profile", "offer", "accept", "decline", "cancel", "gone",
+             "p2p", "relay", "ka", "seen"}
 CONFIG = Path.home() / ".buakela_ngai.json"
 # Annuaire : le serveur y publie son adresse du moment, les clients la lisent ("auto").
 DIRECTORY = "https://ntfy.sh/buakela-ngai-3112fcbcaf9aa8e4"
@@ -52,9 +71,65 @@ def read_line_raw(sock):
         if not b:
             raise ConnectionError("connexion fermée")
         if b == b"\n":
-            return json.loads(buf)
+            obj = json.loads(buf)
+            if not isinstance(obj, dict):
+                raise ValueError("message invalide")
+            return obj
         buf += b
     raise ValueError("ligne trop longue")
+
+
+def read_lines(sock, stop=None):
+    """Messages JSON d'une connexion de contrôle, chacun limité à MAX_LINE octets.
+    Avec stop : la socket a un délai de lecture, et on s'arrête dès que stop() est vrai (sous Windows,
+    fermer une socket ne réveille pas un lecteur bloqué : il doit vérifier lui-même)."""
+    buf = b""
+    while True:
+        try:
+            d = sock.recv(65536)
+        except socket.timeout:
+            if stop is None or stop():
+                raise
+            continue
+        if not d:
+            return
+        buf += d
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                yield obj
+        if len(buf) > MAX_LINE:
+            raise ValueError("message trop long")
+
+
+def clean_text(s, limit):
+    """Retire les caractères invisibles ou de contrôle (dont les inversions de sens d'écriture qui
+    déguisent « photo‮gpj.exe » en « photoexe.jpg »)."""
+    s = "".join(ch for ch in str(s) if unicodedata.category(ch)[0] != "C")
+    return s.strip()[:limit]
+
+
+def safe_file_name(name):
+    """Nom de fichier venu du réseau : jamais de chemin, jamais de caractère caché."""
+    return clean_text(os.path.basename(str(name).replace("\\", "/")), NAME_MAX) or "fichier"
+
+
+DANGEROUS_EXT = {".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".msi", ".lnk", ".ps1", ".vbs", ".js", ".jar",
+                 ".apk", ".hta", ".reg", ".dll", ".sh", ".appimage", ".deb"}
+
+
+def is_dangerous(name):
+    return os.path.splitext(name.lower())[1] in DANGEROUS_EXT
+
+
+def set_send_timeout(sock, seconds):
+    """Délai d'envoi au niveau du système, sans toucher à la lecture (qui peut rester longtemps muette)."""
+    val = struct.pack("I", seconds * 1000) if sys.platform == "win32" else struct.pack("ll", seconds, 0)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, val)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- relais
@@ -67,6 +142,7 @@ class Relay:
         self.offers = {}      # id -> (expéditeur, destinataire)
         self.waiting = {}     # id -> (rôle, socket, Event)
         self.avatars = {}     # pseudo -> photo de profil (PNG base64)
+        self.conns = 0        # connexions ouvertes
 
     def serve_forever(self):
         while True:
@@ -76,7 +152,21 @@ class Relay:
             except OSError:  # connexion coupée pendant l'accueil : on ignore, le serveur continue
                 time.sleep(0.05)
                 continue
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            with self.lock:
+                full = self.conns >= MAX_CONNS
+                if not full:
+                    self.conns += 1
+            if full:
+                conn.close()
+                continue
+            threading.Thread(target=self._handle_counted, args=(conn,), daemon=True).start()
+
+    def _handle_counted(self, conn):
+        try:
+            self._handle(conn)
+        finally:
+            with self.lock:
+                self.conns -= 1
 
     def start(self):
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -91,6 +181,10 @@ class Relay:
             send_json(u[0], obj, u[1])
             return True
         except OSError:
+            try:
+                u[0].close()  # client qui ne lit plus : on le déconnecte
+            except OSError:
+                pass
             return False
 
     def _broadcast_users(self):
@@ -105,7 +199,9 @@ class Relay:
 
     def _handle(self, conn):
         try:
+            conn.settimeout(HELLO_TIMEOUT)
             first = read_line_raw(conn)
+            conn.settimeout(None)
         except (OSError, ValueError):
             conn.close()
             return
@@ -123,7 +219,8 @@ class Relay:
             conn.close()
 
     def _control(self, conn, hello):
-        base = str(hello.get("nick", "")).strip()[:32] or "anonyme"
+        base = clean_text(hello.get("nick", ""), 32) or "anonyme"
+        set_send_timeout(conn, SEND_TIMEOUT)
         wlock = threading.Lock()
         with self.lock:
             nick, n = base, 2
@@ -137,8 +234,14 @@ class Relay:
                 profiles = list(self.avatars.items())
             for who, av in profiles:
                 send_json(conn, {"t": "profile", "nick": who, "avatar": av}, wlock)
-            for line in conn.makefile("rb"):
-                msg = json.loads(line)
+            ka_seen = False
+            for msg in read_lines(conn):
+                if msg.get("t") == "ka":  # battement de cœur : on répond, et un client muet trop longtemps sera fermé
+                    if not ka_seen:
+                        ka_seen = True
+                        conn.settimeout(KA_DEAD)
+                    send_json(conn, {"t": "ka"}, wlock)
+                    continue
                 self._route(nick, msg)
         except (OSError, ValueError):
             pass
@@ -146,6 +249,8 @@ class Relay:
             with self.lock:
                 self.users.pop(nick, None)
                 self.avatars.pop(nick, None)
+                for k in [k for k, (a, b) in self.offers.items() if nick in (a, b)]:
+                    self.offers.pop(k, None)
             conn.close()
             self._broadcast_users()
 
@@ -163,14 +268,35 @@ class Relay:
         if t == "chat":
             text = msg.get("text")
             if isinstance(text, str) and text.strip() and isinstance(to, str):
-                if not self._send_to(to, {"t": "chat", "from": nick, "text": text[:CHAT_MAX]}):
+                out = {"t": "chat", "from": nick, "text": text[:CHAT_MAX]}
+                mid = msg.get("mid")
+                if isinstance(mid, str) and ID_RE.fullmatch(mid):
+                    out["mid"] = mid  # permet l'accusé de lecture
+                if not self._send_to(to, out):
                     self._send_to(nick, {"t": "chat_gone", "who": to})
             return
-        if t not in ("offer", "accept", "decline", "cancel", "p2p", "relay") or not isinstance(oid, str):
+        if t == "seen":  # accusé de lecture : « nick a vu ces messages »
+            ids = msg.get("ids")
+            if isinstance(to, str) and isinstance(ids, list):
+                ids = [i for i in ids[:200] if isinstance(i, str) and ID_RE.fullmatch(i)]
+                if ids:
+                    self._send_to(to, {"t": "seen", "from": nick, "ids": ids})
+            return
+        if t not in ("offer", "accept", "decline", "cancel", "p2p", "relay") or not isinstance(oid, str) \
+                or not ID_RE.fullmatch(oid) or not isinstance(to, str):
             return
         if t == "offer":
+            size = msg.get("size")
+            if not isinstance(size, int) or size < 0:
+                return
+            msg = dict(msg, name=safe_file_name(msg.get("name", "")))
             with self.lock:
-                self.offers[oid] = (nick, to)
+                if to not in self.users:  # personne à prévenir : pas de tuyau ouvert pour rien
+                    pass
+                else:
+                    if len(self.offers) >= MAX_OFFERS:
+                        self.offers.pop(next(iter(self.offers)))
+                    self.offers[oid] = (nick, to)
         else:
             with self.lock:
                 pair = self.offers.get(oid)
@@ -208,6 +334,7 @@ class Relay:
             return
         o_ev.set()
         a, b = (conn, o_conn) if role == "send" else (o_conn, conn)
+        a.settimeout(DATA_IDLE)  # l'expéditeur doit envoyer sans cesse ; le destinataire, lui, attend la fin
         t = threading.Thread(target=pipe, args=(b, a), daemon=True)
         t.start()
         pipe(a, b)
@@ -241,17 +368,43 @@ class Client:
         self.wlock = threading.Lock()
         self.pending = {}  # id -> chemin du fichier proposé
         self.signals = {}  # id -> file des messages p2p/relay d'un transfert reçu
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         send_json(self.sock, {"t": "hello", "nick": nick}, self.wlock)
         self.nick = nick
+        self.last_rx = time.monotonic()
+        self.ka_ok = False  # le serveur répond aux battements (serveurs récents)
+        self.closed = False
         threading.Thread(target=self._reader, daemon=True).start()
+        threading.Thread(target=self._keepalive, daemon=True).start()
+
+    def _keepalive(self):
+        """Ligne coupée sans prévenir (tunnel, box, Wi-Fi endormi) : on le détecte et on force la reconnexion."""
+        while not self.closed:
+            time.sleep(KA_EVERY)
+            try:
+                send_json(self.sock, {"t": "ka"}, self.wlock)
+            except OSError:
+                self.close()
+                return
+            if self.ka_ok and time.monotonic() - self.last_rx > KA_DEAD:
+                self.close()
+                return
 
     def _reader(self):
         try:
-            for line in self.sock.makefile("rb"):
-                msg = json.loads(line)
+            self.sock.settimeout(READ_POLL)
+            for msg in read_lines(self.sock, stop=lambda: self.closed):
+                self.last_rx = time.monotonic()
+                if msg.get("t") == "ka":
+                    self.ka_ok = True
+                    continue
+                if msg.get("t") not in NET_TYPES:
+                    continue  # ordre local (update, retarget…) ou inconnu : jamais accepté du réseau
+                if "id" in msg and not (isinstance(msg["id"], str) and ID_RE.fullmatch(msg["id"])):
+                    continue
                 if msg.get("t") == "welcome":
-                    self.nick = msg["nick"]
-                if msg.get("t") == "accept" and msg["id"] in self.pending:
+                    self.nick = clean_text(msg.get("nick", self.nick), 40) or self.nick
+                if msg.get("t") == "accept" and msg.get("id") in self.pending:
                     path = self.pending.pop(msg["id"])
                     offset = msg.get("offset", 0)
                     if not isinstance(offset, int) or not 0 <= offset <= os.path.getsize(path):
@@ -271,24 +424,38 @@ class Client:
         self.on_event({"t": "disconnected"})
 
     def close(self):
+        self.closed = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)  # réveille le lecteur bloqué, même sur une ligne morte
+        except OSError:
+            pass
         try:
             self.sock.close()
         except OSError:
             pass
 
-    def offer(self, to, path):
+    def offer(self, to, path, fid=None):
+        """fid : identifiant secret et stable du fichier, le même à chaque renvoi -> le destinataire reprend
+        sans redemander (personne d'autre ne le connaît, donc personne ne peut détourner la reprise)."""
         oid = uuid.uuid4().hex
         self.pending[oid] = path
-        send_json(self.sock, {"t": "offer", "id": oid, "to": to,
-                              "name": os.path.basename(path),
-                              "size": os.path.getsize(path)}, self.wlock)
+        msg = {"t": "offer", "id": oid, "to": to, "name": os.path.basename(path), "size": os.path.getsize(path)}
+        if fid:
+            msg["fid"] = fid
+        send_json(self.sock, msg, self.wlock)
         return oid
 
     def set_avatar(self, b64):
         self._send({"t": "profile", "avatar": b64})
 
     def chat(self, to, text):
-        self._send({"t": "chat", "to": to, "text": text[:CHAT_MAX]})
+        """Envoie un message ; renvoie son identifiant (pour l'accusé de lecture)."""
+        mid = uuid.uuid4().hex
+        self._send({"t": "chat", "to": to, "text": text[:CHAT_MAX], "mid": mid})
+        return mid
+
+    def seen(self, to, ids):
+        self._send({"t": "seen", "to": to, "ids": list(ids)[:200]})
 
     def decline(self, oid, to):
         send_json(self.sock, {"t": "decline", "id": oid, "to": to}, self.wlock)
@@ -393,7 +560,9 @@ class Client:
                     if time.monotonic() - last > 0.1:
                         last = time.monotonic()
                         self._progress(oid, sent, total, "run")
-                d.shutdown(socket.SHUT_WR)
+                # Pas de demi-fermeture : à travers le tunnel, la « fin » pouvait doubler les derniers octets
+                # (fichier reçu incomplet de 4 octets). Le destinataire compte les octets et répond OK.
+                d.settimeout(ACK_TIMEOUT)
                 ok = d.recv(16)  # accusé de réception du destinataire
             if ok.startswith(b"OK"):
                 self._progress(oid, sent, total, "done")

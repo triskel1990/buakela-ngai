@@ -15,7 +15,9 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Handler
+import android.os.PowerManager
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -29,9 +31,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class Msg(val mine: Boolean?, val text: String, val time: String)
+data class Msg(val mine: Boolean?, val text: String, val time: String, val mid: String? = null) {
+    var seen = false  // mon message a été vu par l'autre
+}
 class Transfer(val title: String, val incoming: Boolean) {
     var done = 0L; var total = 0L; var state = "wait"; var info = ""
+    var t0 = 0L; var d0 = 0L; var speed = 0.0  // vitesse mesurée toutes les 2 s (octets/s)
 }
 
 /** État de l'app (thread principal uniquement) : connexion, personnes, discussions, transferts, notifications. */
@@ -73,6 +78,7 @@ object Hub {
         nm.createNotificationChannel(NotificationChannel(CH_MSG, "Messages", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_SERVICE, "Connexion", NotificationManager.IMPORTANCE_MIN))
         myAvatar?.let { decodeAvatar(it) }?.let { photos[nick] = it }
+        loadJobs()
         Thread({ connectLoop() }, "buakela-connexion").apply { isDaemon = true }.start()
         Thread({ checkUpdate() }, "buakela-maj").apply { isDaemon = true }.start()
     }
@@ -90,6 +96,21 @@ object Hub {
             }
             Thread.sleep(RETRY_MS)
         }
+    }
+
+    private val unseen = mutableMapOf<String, MutableList<String>>()  // pseudo -> ses messages pas encore vus
+
+    /** Discussion affichée à l'écran : on envoie « Vu » à l'autre. */
+    fun markSeen(who: String) {
+        val ids = unseen.remove(who) ?: return
+        val c = client ?: return
+        Thread { runCatching { c.seen(who, ids) } }.start()
+    }
+
+    /** Bouton Vider : retire les transferts terminés ou échoués. */
+    fun clearTransfers() {
+        transfers.entries.removeIf { it.value.state == "done" || it.value.state == "fail" }
+        refresh()
     }
 
     fun reconnect() {
@@ -111,19 +132,26 @@ object Hub {
                 val list = m.optJSONArray("list")
                 users.clear()
                 for (i in 0 until (list?.length() ?: 0)) list!!.optString(i).takeIf { it != myNick }?.let { users.add(it) }
+                resumeJobs()  // quelqu'un revient en ligne : ses envois en pause repartent
             }
             "profile" -> decodeAvatar(m.optString("avatar"))?.let { photos[m.optString("nick")] = it }
             "chat" -> {
                 val who = m.optString("from")
                 val text = m.optString("text")
                 addMsg(who, false, text)
+                m.optString("mid").takeIf { it.isNotEmpty() }?.let { unseen.getOrPut(who) { mutableListOf() }.add(it) }
+                if (visibleChat == who && ui != null) markSeen(who)
                 if (visibleChat != who) {
                     unread[who] = (unread[who] ?: 0) + 1
                     notify(who.hashCode(), who, text, who)
                 }
             }
             "chat_gone" -> addMsg(m.optString("who"), null, "${m.optString("who")} n'est plus connecté : message non remis")
-            "offer" -> {
+            "seen" -> {
+                val ids = m.optJSONArray("ids")?.let { a -> (0 until a.length()).map { a.optString(it) }.toSet() } ?: emptySet()
+                chats[m.optString("from")]?.forEach { if (it.mine == true && it.mid in ids) it.seen = true }
+            }
+            "offer" -> if (!tryResume(m)) {
                 offers[m.optString("id")] = m
                 val who = m.optString("from")
                 val what = "${safeName(m)} (${human(m.optLong("size"))})"
@@ -131,8 +159,17 @@ object Hub {
                 val ask = askOffer
                 if (ask != null) ask(m) else notify(m.optString("id").hashCode(), who, "veut vous envoyer $what", who)
             }
-            "decline" -> transfers[m.optString("id")]?.let { it.state = "fail"; it.info = "refusé par ${m.optString("from")}" }
-            "gone" -> transfers[m.optString("id")]?.let { it.state = "fail"; it.info = "${m.optString("who")} n'est pas connecté" }
+            "decline" -> {
+                val fid = jobOf[m.optString("id")]
+                if (fid != null) dropJob(fid)
+                transfers[fid ?: m.optString("id")]?.let { it.state = "fail"; it.info = "refusé par ${m.optString("from")}" }
+                updateLocks()
+            }
+            "gone" -> {
+                if (!jobStopped(m.optString("id"), "${m.optString("who")} n'est pas en ligne"))
+                    transfers[m.optString("id")]?.let { it.state = "fail"; it.info = "${m.optString("who")} n'est pas connecté" }
+                updateLocks()
+            }
             "progress" -> progress(m)
             "disconnected" -> {
                 client = null
@@ -143,18 +180,150 @@ object Hub {
         refresh()
     }
 
+    // Envois gardés sur le téléphone (survivent à la fermeture) : fid -> {to, uri, name, size}.
+    // Destinataire absent ou coupure -> pause ; il revient -> reprise à l'octet près, sans rien redemander.
+    private val jobs = mutableMapOf<String, JSONObject>()
+    private val jobOf = mutableMapOf<String, String>()  // id de l'essai -> fid
+    private val oidOf = mutableMapOf<String, String>()  // fid -> id de l'essai
+    private const val RETRY_DELAY_MS = 3000L
+    private val FID_RE = Regex("^[0-9a-f]{32}$")
+
+    private fun saveJobs() = prefs.edit().putString("outbox", JSONObject(jobs as Map<*, *>).toString()).apply()
+
+    private fun loadJobs() {
+        val o = runCatching { JSONObject(prefs.getString("outbox", "{}") ?: "{}") }.getOrNull() ?: return
+        for (fid in o.keys()) {
+            val j = o.optJSONObject(fid) ?: continue
+            jobs[fid] = j
+            transfers[fid] = Transfer("→ ${j.optString("to")} : ${j.optString("name")} (${human(j.optLong("size"))})", false)
+                .also { it.total = j.optLong("size"); it.state = "pause"; it.info = "⏸ en attente de ${j.optString("to")}" }
+        }
+    }
+
+    private fun pause(fid: String, why: String) {
+        transfers[fid]?.let { it.state = "pause"; it.info = "⏸ en pause — $why. Reprise automatique dès que possible." }
+        updateLocks()
+    }
+
+    private fun startJob(fid: String) {
+        val job = jobs[fid] ?: return
+        if (fid in oidOf) return
+        val to = job.getString("to")
+        val c = client
+        if (c == null || to !in users) { pause(fid, "$to n'est pas en ligne"); refresh(); return }
+        val uri = Uri.parse(job.getString("uri"))
+        val o = Outgoing(to, job.getString("name"), job.getLong("size")) {
+            app.contentResolver.openInputStream(uri) ?: throw IOException("fichier introuvable")
+        }
+        oidOf[fid] = ""  // réservé pendant l'envoi de l'offre
+        transfers[fid]?.let { it.state = "wait"; it.info = "en attente d'acceptation…" }
+        Thread {
+            val id = runCatching { c.offer(o, fid) }.getOrNull()
+            main.post {
+                if (id == null) { oidOf.remove(fid); pause(fid, "connexion perdue") } else { oidOf[fid] = id; jobOf[id] = fid }
+                refresh()
+            }
+        }.start()
+    }
+
+    /** Coupure ou absence : pause puis nouvel essai (tout de suite si l'autre est toujours là). */
+    private fun jobStopped(id: String, why: String): Boolean {
+        val fid = jobOf.remove(id) ?: return false
+        oidOf.remove(fid)
+        if (fid in jobs) {
+            pause(fid, why)
+            main.postDelayed({ startJob(fid) }, RETRY_DELAY_MS)
+        }
+        return true
+    }
+
+    private fun resumeJobs() {
+        for (fid in jobs.keys.toList()) if (fid !in oidOf && jobs[fid]?.optString("to") in users) startJob(fid)
+    }
+
+    private fun dropJob(fid: String) {
+        jobs.remove(fid); saveJobs()
+        oidOf.remove(fid)?.let { jobOf.remove(it) }
+    }
+
+    fun isJob(key: String) = key in jobs
+
+    /** Bouton ✕ sur un envoi : on l'abandonne. */
+    fun cancelJob(fid: String) {
+        if (fid !in jobs) return
+        dropJob(fid)
+        transfers[fid]?.let { it.state = "fail"; it.info = "annulé" }
+        updateLocks(); refresh()
+    }
+
+    // Réceptions à reprendre : fid -> {from, uri, size} (fichier en cours dans Téléchargements)
+    private fun inbox() = runCatching { JSONObject(prefs.getString("inbox", "{}") ?: "{}") }.getOrNull() ?: JSONObject()
+    private fun saveInbox(o: JSONObject) = prefs.edit().putString("inbox", o.toString()).apply()
+
+    /** Même fichier qu'avant une coupure (identifiant secret) : on reprend sans redemander. */
+    private fun tryResume(m: JSONObject): Boolean {
+        val fid = m.optString("fid").takeIf { FID_RE.matches(it) } ?: return false
+        val e = inbox().optJSONObject(fid) ?: return false
+        if (e.optString("from") != m.optString("from") || e.optLong("size") != m.optLong("size")) return false
+        val uri = Uri.parse(e.optString("uri"))
+        val have = runCatching { app.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: return false
+        if (have < 0 || have > m.optLong("size")) return false
+        val c = client ?: return false
+        val id = m.optString("id")
+        saving[id] = uri
+        transfers[id] = Transfer("← ${m.optString("from")} : ${safeName(m)} — reprise", true).also { it.total = m.optLong("size"); it.done = have }
+        c.accept(m, have) { app.contentResolver.openOutputStream(uri, "wa") ?: throw IOException("enregistrement impossible") }
+        return true
+    }
+
+    private var wake: PowerManager.WakeLock? = null
+    private var wifi: WifiManager.WifiLock? = null
+
+    /** Pendant un transfert : processeur et Wi-Fi restent éveillés même écran éteint. */
+    private fun updateLocks() {
+        val busy = transfers.values.any { it.state == "run" }  // une offre sans réponse ne garde pas le Wi-Fi éveillé
+        if (busy && wake == null) {
+            wake = app.getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "buakela:transfert").apply { acquire(6 * 3600_000L) }
+            @Suppress("DEPRECATION")
+            wifi = (app.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "buakela:transfert").apply { acquire() }
+        } else if (!busy && wake != null) {
+            runCatching { wake?.release() }; runCatching { wifi?.release() }
+            wake = null; wifi = null
+        }
+    }
+
     private fun progress(m: JSONObject) {
         val id = m.optString("id")
-        val t = transfers[id] ?: return
+        val key = jobOf[id] ?: id  // envoi : la ligne suit le fichier, pas l'essai
+        val t = transfers[key] ?: return
         t.done = m.optLong("done"); t.total = m.optLong("total"); t.state = m.optString("state"); t.info = m.optString("info")
+        if (t.state == "run") {
+            val now = System.currentTimeMillis()
+            if (t.t0 == 0L) { t.t0 = now; t.d0 = t.done }
+            else if (now - t.t0 >= 2000) { t.speed = (t.done - t.d0) * 1000.0 / (now - t.t0); t.t0 = now; t.d0 = t.done }
+        }
+        updateLocks()
+        if (jobOf.containsKey(id)) {
+            if (t.state == "done") dropJob(key)
+            else if (t.state == "fail") jobStopped(id, "coupé à ${if (t.total > 0) 100 * t.done / t.total else 0} %")
+            return
+        }
         val uri = saving[id] ?: return
         if (t.state == "done") {
             app.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
             saving.remove(id)
+            val inb = inbox()
+            inb.keys().asSequence().toList().filter { inb.optJSONObject(it)?.optString("uri") == uri.toString() }.forEach { inb.remove(it) }
+            saveInbox(inb)
             t.info = "dans Téléchargements/BUAKELA NGAI"
         } else if (t.state == "fail") {
-            runCatching { app.contentResolver.delete(uri, null, null) } // fichier incomplet : on ne le garde pas
             saving.remove(id)
+            val inb = inbox()
+            val kept = inb.keys().asSequence().any { inb.optJSONObject(it)?.optString("uri") == uri.toString() }
+            if (kept) t.info = "⏸ interrompu — reprendra tout seul quand l'expéditeur renverra"
+            else runCatching { app.contentResolver.delete(uri, null, null) } // pas de reprise possible : on ne garde pas
         }
     }
 
@@ -164,14 +333,15 @@ object Hub {
 
     fun sendChat(to: String, text: String): Boolean {
         val c = client ?: return false
-        Thread { runCatching { c.chat(to, text) } }.start()
-        addMsg(to, true, text)
+        val mid = newId()
+        Thread { runCatching { c.chat(to, text, mid) } }.start()
+        chats.getOrPut(to) { mutableListOf() }.add(Msg(true, text, now(), mid))
         refresh()
         return true
     }
 
     fun sendFile(to: String, uri: Uri) {
-        val c = client ?: return
+        runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         var name = "fichier"
         var size = -1L
         app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
@@ -181,15 +351,13 @@ object Hub {
             }
         }
         if (size < 0) return
-        val o = Outgoing(to, name, size) { app.contentResolver.openInputStream(uri) ?: throw IOException("fichier illisible") }
-        Thread {
-            val id = runCatching { c.offer(o) }.getOrNull() ?: return@Thread
-            main.post {
-                transfers[id] = Transfer("→ $to : $name (${human(size)})", false).also { it.total = size; it.info = "en attente d'acceptation…" }
-                addMsg(to, null, "📎 $name proposé")
-                refresh()
-            }
-        }.start()
+        val fid = newId()
+        jobs[fid] = JSONObject().put("to", to).put("uri", uri.toString()).put("name", name).put("size", size)
+        saveJobs()
+        transfers[fid] = Transfer("→ $to : $name (${human(size)})", false).also { it.total = size }
+        addMsg(to, null, "📎 $name proposé")
+        startJob(fid)
+        refresh()
     }
 
     fun answerOffer(m: JSONObject, yes: Boolean) {
@@ -210,13 +378,22 @@ object Hub {
         }
         val uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
         saving[id] = uri
+        m.optString("fid").takeIf { FID_RE.matches(it) }?.let { fid ->  // pour reprendre après une coupure
+            saveInbox(inbox().put(fid, JSONObject().put("from", from).put("uri", uri.toString()).put("size", m.optLong("size"))))
+        }
         transfers[id] = Transfer("← $from : $name (${human(m.optLong("size"))})", true).also { it.total = m.optLong("size") }
-        c.accept(m) { app.contentResolver.openOutputStream(uri) ?: throw IOException("enregistrement impossible") }
+        c.accept(m, 0) { app.contentResolver.openOutputStream(uri) ?: throw IOException("enregistrement impossible") }
         refresh()
     }
 
     /** Nom venant du réseau : jamais de chemin. */
-    fun safeName(m: JSONObject) = m.optString("name", "fichier").substringAfterLast('/').substringAfterLast('\\').ifBlank { "fichier" }
+    /** Nom venu du réseau : sans chemin ni caractère invisible (pas de faux « photo.jpg » qui serait un .apk). */
+    fun safeName(m: JSONObject) = m.optString("name", "fichier").substringAfterLast('/').substringAfterLast('\\')
+        .filter { !Character.isISOControl(it) && Character.getType(it) != Character.FORMAT.toInt() }.trim().take(255)
+        .ifBlank { "fichier" }
+
+    private val DANGEROUS = setOf("apk", "exe", "bat", "cmd", "scr", "msi", "lnk", "ps1", "vbs", "js", "jar", "sh", "xapk", "apks")
+    fun isDangerous(name: String) = name.substringAfterLast('.', "").lowercase() in DANGEROUS
 
     fun setMyPhoto(uri: Uri?) {
         val b64 = uri?.let { makeAvatar(it) }
@@ -228,6 +405,26 @@ object Hub {
             photos.remove(nick); photos.remove(myNick)
         }
         refresh()
+    }
+
+    /** Amis (sur ce téléphone seulement) et vue choisie : "friends" ou "all". */
+    val friends: Set<String> get() = prefs.getStringSet("friends", emptySet()) ?: emptySet()
+    var view: String
+        get() = prefs.getString("view", "friends") ?: "friends"
+        set(v) = prefs.edit().putString("view", v).apply()
+
+    fun toggleFriend(n: String) {
+        val f = friends.toMutableSet()
+        if (!f.remove(n)) f.add(n)
+        prefs.edit().putStringSet("friends", f).apply()
+    }
+
+    /** Vue « Amis » : amis + qui nous a écrit. Sans amis : tout le monde. Puis filtre de recherche. */
+    fun visibleUsers(query: String): List<String> {
+        val f = friends
+        val onlyFriends = view == "friends" && f.isNotEmpty()
+        val q = query.trim().lowercase()
+        return users.filter { (!onlyFriends || it in f || (unread[it] ?: 0) > 0) && (q.isEmpty() || q in it.lowercase()) }
     }
 
     fun saveNick(n: String) {

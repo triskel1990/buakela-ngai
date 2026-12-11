@@ -21,6 +21,15 @@ const val DIRECTORY = "https://ntfy.sh/buakela-ngai-3112fcbcaf9aa8e4"
 const val CHAT_MAX = 4000
 private const val CHUNK = 256 * 1024
 private const val PAIR_TIMEOUT_S = 60L
+const val ACK_TIMEOUT_MS = 120_000
+private const val MAX_LINE = 256 * 1024      // octets par message de contrôle (photo comprise)
+private const val KA_EVERY_MS = 25_000L      // battement de cœur (garde la ligne ouverte)
+private const val KA_DEAD_MS = 80_000L       // rien reçu depuis : connexion morte -> reconnexion
+private val ID_RE = Regex("^[0-9a-f]{32}$")
+// Seuls types acceptés du réseau : un faux serveur ne peut rien déclencher d'autre.
+private val NET_TYPES = setOf("welcome", "users", "chat", "chat_gone", "profile", "offer", "accept", "decline",
+    "cancel", "gone", "p2p", "relay", "ka", "seen")
+fun newId(): String = UUID.randomUUID().toString().replace("-", "")
 private val ADDR_RE = Regex("^[\\w.-]+:\\d{1,5}$")
 
 /** Adresse du serveur publiée dans l'annuaire (validée : elle vient d'internet). */
@@ -48,15 +57,20 @@ class Client(val host: String, val port: Int, nick: String, private val onEvent:
     private val wlock = Any()
     @Volatile var nick: String = nick
         private set
+    @Volatile private var lastRx = System.currentTimeMillis()
+    @Volatile private var kaOk = false
+    @Volatile private var closed = false
     private val pending = ConcurrentHashMap<String, Outgoing>()
     private val signals = ConcurrentHashMap<String, LinkedBlockingQueue<JSONObject>>()
 
     init {
         sock.connect(InetSocketAddress(host, port), 10_000)
         sock.tcpNoDelay = true
+        sock.keepAlive = true
         out = sock.getOutputStream()
         send(JSONObject().put("t", "hello").put("nick", nick))
         Thread({ reader() }, "buakela-lecteur").apply { isDaemon = true }.start()
+        Thread({ keepalive() }, "buakela-battement").apply { isDaemon = true }.start()
     }
 
     private fun send(o: JSONObject) {
@@ -64,14 +78,44 @@ class Client(val host: String, val port: Int, nick: String, private val onEvent:
         synchronized(wlock) { out.write(b); out.flush() }
     }
 
+    /** Ligne coupée sans prévenir (tunnel, box, Wi-Fi/4G qui change) : détectée, puis reconnexion. */
+    private fun keepalive() {
+        while (!closed) {
+            Thread.sleep(KA_EVERY_MS)
+            if (closed) return
+            try {
+                send(JSONObject().put("t", "ka"))
+            } catch (_: IOException) {
+                close(); return
+            }
+            if (kaOk && System.currentTimeMillis() - lastRx > KA_DEAD_MS) { close(); return }
+        }
+    }
+
+    /** Une ligne JSON, limitée à MAX_LINE octets (un message géant ne peut pas saturer la mémoire). */
+    private fun readLineBounded(inp: InputStream): String? {
+        val buf = java.io.ByteArrayOutputStream()
+        while (true) {
+            val b = inp.read()
+            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
+            if (b == '\n'.code) return buf.toString("UTF-8")
+            buf.write(b)
+            if (buf.size() > MAX_LINE) throw IOException("message trop long")
+        }
+    }
+
     private fun reader() {
         try {
-            val r = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+            val inp = java.io.BufferedInputStream(sock.getInputStream(), 64 * 1024)
             while (true) {
-                val line = r.readLine() ?: break
+                val line = readLineBounded(inp) ?: break
+                lastRx = System.currentTimeMillis()
                 val m = runCatching { JSONObject(line) }.getOrNull() ?: continue
                 val t = m.optString("t")
+                if (t == "ka") { kaOk = true; continue }
+                if (t !in NET_TYPES) continue
                 val id = m.optString("id")
+                if (m.has("id") && !ID_RE.matches(id)) continue
                 if (t == "welcome") nick = m.optString("nick", nick)
                 if (t == "accept") {
                     val o = pending.remove(id)
@@ -86,21 +130,29 @@ class Client(val host: String, val port: Int, nick: String, private val onEvent:
             }
         } catch (_: IOException) {
         }
+        closed = true
         onEvent(JSONObject().put("t", "disconnected"))
     }
 
-    fun close() = runCatching { sock.close() }
+    fun close() = runCatching { closed = true; runCatching { sock.shutdownInput() }; sock.close() }
 
-    fun chat(to: String, text: String) = send(JSONObject().put("t", "chat").put("to", to).put("text", text.take(CHAT_MAX)))
+    fun chat(to: String, text: String, mid: String = newId()) =
+        send(JSONObject().put("t", "chat").put("to", to).put("text", text.take(CHAT_MAX)).put("mid", mid))
+
+    /** Accusé de lecture : « j'ai vu ces messages ». */
+    fun seen(to: String, ids: List<String>) = send(JSONObject().put("t", "seen").put("to", to).put("ids", JSONArray(ids.take(200))))
 
     fun setAvatar(b64: String) = send(JSONObject().put("t", "profile").put("avatar", b64))
 
     fun decline(id: String, to: String) = send(JSONObject().put("t", "decline").put("id", id).put("to", to))
 
-    fun offer(o: Outgoing): String {
+    /** fid : identifiant secret et stable du fichier (le même à chaque renvoi) -> reprise sans redemander. */
+    fun offer(o: Outgoing, fid: String? = null): String {
         val id = UUID.randomUUID().toString().replace("-", "")
         pending[id] = o
-        send(JSONObject().put("t", "offer").put("id", id).put("to", o.to).put("name", o.name).put("size", o.size))
+        val m = JSONObject().put("t", "offer").put("id", id).put("to", o.to).put("name", o.name).put("size", o.size)
+        if (fid != null) m.put("fid", fid)
+        send(m)
         return id
     }
 
@@ -146,7 +198,10 @@ class Client(val host: String, val port: Int, nick: String, private val onEvent:
                         }
                     }
                     dout.flush()
-                    d.shutdownOutput()
+                    if (sent != o.size) throw IOException("fichier plus court que prévu ($sent / ${o.size} octets)")
+                    // Pas de shutdownOutput : à travers le tunnel la « fin » pouvait doubler les derniers octets.
+                    // Le destinataire compte les octets et répond OK.
+                    d.soTimeout = ACK_TIMEOUT_MS
                     val ack = d.getInputStream().readNBytesCompat(2)
                     if (ack.contentEquals("OK".toByteArray())) progress(id, sent, o.size, "done")
                     else progress(id, sent, o.size, "fail", "le destinataire n'a pas tout reçu")
@@ -158,20 +213,21 @@ class Client(val host: String, val port: Int, nick: String, private val onEvent:
     }
 
     /** Destinataire : on n'annonce aucune adresse directe, l'expéditeur passe donc par le serveur. */
-    fun accept(offer: JSONObject, sink: () -> OutputStream) {
+    /** offset : octets déjà reçus avant une coupure (le sink doit alors écrire à la suite). */
+    fun accept(offer: JSONObject, offset: Long = 0, sink: () -> OutputStream) {
         val id = offer.getString("id")
         val q = LinkedBlockingQueue<JSONObject>()
         signals[id] = q
-        Thread({ recvFlow(offer, q, sink) }, "buakela-reception").apply { isDaemon = true }.start()
+        Thread({ recvFlow(offer, offset, q, sink) }, "buakela-reception").apply { isDaemon = true }.start()
     }
 
-    private fun recvFlow(offer: JSONObject, q: LinkedBlockingQueue<JSONObject>, sink: () -> OutputStream) {
+    private fun recvFlow(offer: JSONObject, offset: Long, q: LinkedBlockingQueue<JSONObject>, sink: () -> OutputStream) {
         val id = offer.getString("id")
         val total = offer.getLong("size")
-        var got = 0L
+        var got = offset.coerceIn(0, total)
         try {
             send(JSONObject().put("t", "accept").put("id", id).put("to", offer.getString("from"))
-                .put("offset", 0).put("cands", JSONArray()))
+                .put("offset", got).put("cands", JSONArray()))
             var msg = q.poll(PAIR_TIMEOUT_S, TimeUnit.SECONDS) ?: throw IOException("délai dépassé")
             if (msg.optString("t") == "p2p") msg = q.poll(PAIR_TIMEOUT_S, TimeUnit.SECONDS) ?: throw IOException("délai dépassé")
             if (msg.optString("t") != "relay") throw IOException("négociation impossible")

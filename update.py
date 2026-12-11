@@ -1,14 +1,16 @@
 """Mise à jour automatique : compare VERSION à la dernière release GitHub et remplace l'exe."""
 import json
 import os
+import shlex
 import time
 import subprocess
 import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 REPO = "triskel1990/buakela-ngai"  # "compte/depot" GitHub ; vide = mises à jour désactivées
+TRUSTED_PREFIX = f"https://github.com/{REPO}/releases/download/"
 # Nom du fichier dans la Release. Volontairement différent de celui de la v1.1.0 : l'installateur de la v1.1.0
 # ne remplace pas bien l'exe, il ne doit donc jamais trouver de mise à jour (installer la v1.2.0 à la main une fois).
 ASSETS = ("BUAKELA-NGAI.exe",) if sys.platform == "win32" else ("BUAKELA-NGAI-linux",)
@@ -62,6 +64,8 @@ def install(url, tag=""):
     """Télécharge la nouvelle version puis la met en place via un petit script (l'exe ouvert est verrouillé).
     Le script ferme toutes les copies (interface + serveur), remplace l'exe et relance l'interface,
     qui relance elle-même le serveur sur le PC serveur. L'appelant doit quitter juste après."""
+    if not str(url).startswith(TRUSTED_PREFIX):  # seule source acceptée : les Releases officielles, en https
+        raise OSError("adresse de mise à jour refusée")
     _remember_try(tag)
     exe = sys.executable
     new = exe + ".new"
@@ -102,13 +106,14 @@ def _install_linux(exe, new):
     (fenêtre + serveur) et on relance la fenêtre, qui relance le serveur sur le PC serveur."""
     os.chmod(new, 0o755)
     os.replace(new, exe)
-    script = os.path.join(tempfile.gettempdir(), "buakela_update.sh")
-    with open(script, "w", encoding="utf-8") as f:
+    fd, script = tempfile.mkstemp(prefix="buakela_update_", suffix=".sh")  # nom imprévisible, créé pour nous seuls
+    q = shlex.quote(exe)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(f"""#!/bin/sh
 sleep 2
-pkill -f '{exe}'
+pkill -f {q}
 sleep 1
-nohup '{exe}' >/dev/null 2>&1 &
+nohup {q} >/dev/null 2>&1 &
 rm -f "$0"
 """)
     subprocess.Popen(["/bin/sh", script], start_new_session=True, close_fds=True,

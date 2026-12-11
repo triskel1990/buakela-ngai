@@ -29,6 +29,13 @@ Choisis un pseudo. Sur PC, laisse l'adresse sur « auto ». Un seul PC du groupe
 
 Sur Android, les fichiers passent toujours par le serveur (pas encore de mode direct) : c'est plus lent qu'entre deux PC. Les fichiers reçus vont dans **Téléchargements/BUAKELA NGAI**.
 
+## Nouveautés 1.4
+- **Recherche** par surnom et bascule **★ Amis / Tout le monde** (☆ pour ajouter un ami ; sans amis, on voit tout le monde).
+- **⟳ Actualiser** la liste, **🗑 Vider** les transferts terminés, accusé de lecture **✓✓ Vu**.
+- **Aucune taille maximale** (même 100 Go) : si l'autre se déconnecte, l'envoi se met **⏸ en pause** et reprend tout seul, à l'octet près, quand il revient — même après avoir fermé l'app. Vitesse et temps restant affichés.
+- Connexion surveillée (battement toutes les 25 s) : plus besoin de relancer l'app quand les gens disparaissent.
+- Sécurité : mises à jour acceptées uniquement depuis GitHub, un faux serveur ne peut rien déclencher, noms de fichiers déguisés nettoyés, alerte avant de recevoir un programme (.exe, .apk…), serveur protégé contre la saturation.
+
 ## Mise à jour
 - Windows et Linux : automatique, au démarrage ou toutes les 6 heures.
 - Android : l'app affiche « Nouvelle version » ; un toucher télécharge l'APK, puis Android demande de confirmer l'installation.

@@ -1,24 +1,28 @@
 """Interface tkinter de BUAKELA NGAI (style Goza). Le réseau tourne dans des threads -> file d'attente -> boucle tk."""
+import base64
 import json
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
+import uuid
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import avatar
 import notify
+import store
 import update
-from transfert import (CONFIG, PORT, REPUBLISH_EVERY, Client, human, lookup_address, parse_addr,
-                       register_startup, server_id, server_running, start_background_server)
+from transfert import (CONFIG, ID_RE, PORT, REPUBLISH_EVERY, Client, human, lookup_address, parse_addr,
+                       is_dangerous, register_startup, safe_file_name, server_id, server_running, start_background_server)
 
 APP = "BUAKELA NGAI"
 SIGNATURE = "Créé par The King 3"
 RETRY_MS = 3000
 RETRY_SEND_MS = 10000
-MAX_RETRIES = 50
+RESUME_WINDOW = 30 * 60  # s : passé ce délai, une reprise redemande l'accord (pseudo peut-être usurpé)
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 SERVER_WATCH_MS = 30000  # PC serveur : relance le serveur s'il s'est arrêté
 UPDATE_WAIT_MS = 30000  # une mise à jour attend la fin des transferts en cours
@@ -50,8 +54,22 @@ def draw_avatar(cv, nick, photo, size, online=False, bg="panel"):
         cv.create_oval(size - 2 * r - 1, size - 2 * r - 1, size - 1, size - 1, fill=C["ok"], outline=C[bg], width=2)
 
 
+def png_size(b64):
+    """Largeur et hauteur lues dans l'en-tête PNG, AVANT tout décodage (image piégée = refusée)."""
+    try:
+        head = base64.b64decode(str(b64)[:64] + "==")[:24]
+    except ValueError:
+        return 0, 0
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return 0, 0
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
 def photo_from_b64(b64, size):
     """PNG base64 venu du réseau -> image tk à la bonne taille, ou None si illisible."""
+    w, h = png_size(b64)
+    if not 0 < w <= 400 or not 0 < h <= 400:
+        return None
     try:
         img = tk.PhotoImage(data=b64)
     except (tk.TclError, TypeError):
@@ -156,7 +174,7 @@ def setup_dialog(root, cfg=None):
         except ValueError:
             messagebox.showwarning(APP, "Adresse invalide (exemple : 1.2.3.4:5050).", parent=win)
             return
-        result.update(nick=n[:32], server=server.get().strip(), host=host.get())
+        result.update(cfg, nick=n[:32], server=server.get().strip(), host=host.get())  # garde amis et vue
         try:
             avatar.save_avatar(pic["b64"])
         except OSError as e:
@@ -206,7 +224,9 @@ class ChatView(tk.Frame):
         if not self.msgs:
             cv.create_text(w / 2, 60, text=self.placeholder, fill=C["muted"], font=(FONT, 10), width=w - 40)
         y, pad, maxw = 14, 10, int(w * 0.62)
-        for mine, text, hour in self.msgs:
+        for m in self.msgs:
+            mine, text, hour = m[:3]
+            status = m[4] if len(m) > 4 else ""
             if mine is None:
                 t = cv.create_text(w / 2, y, text=text, fill=C["muted"], font=(FONT, 8, "italic"), anchor="n", width=w - 40)
                 y = cv.bbox(t)[3] + 12
@@ -219,8 +239,9 @@ class ChatView(tk.Frame):
             cv.coords(t, x, y + pad)
             bx1, by2, bx2 = x - pad, y + th + 2 * pad, x + tw + pad
             cv.tag_lower(round_rect(cv, bx1, y, bx2, by2, 14, fill=C["accent"] if mine else C["bubble"]), t)
-            cv.create_text(bx2 if mine else bx1, by2 + 3, anchor="ne" if mine else "nw", text=hour,
-                           fill=C["muted"], font=(FONT, 7))
+            mark = {"sent": "  ✓", "seen": "  ✓✓ Vu"}.get(status, "") if mine else ""
+            cv.create_text(bx2 if mine else bx1, by2 + 3, anchor="ne" if mine else "nw", text=hour + mark,
+                           fill=C["accent"] if status == "seen" else C["muted"], font=(FONT, 7))
             y = by2 + 20
         cv.configure(scrollregion=(0, 0, w, y))
         cv.yview_moveto(1.0)
@@ -252,10 +273,15 @@ class App:
         self.client = None
         self.rows = {}      # id -> (barre, libellé)
         self.active = set()  # transferts pas encore terminés (une mise à jour les attend)
-        self.outgoing = {}  # id -> [destinataire, chemin, essais]  (pour le renvoi automatique)
+        self.jobs = store.load(store.OUTBOX)   # fid -> envoi à terminer (survit à la fermeture)
+        self.inbox = store.load(store.INBOX)   # fid -> réception à reprendre (chemin du .part)
+        self.oid_of, self.job_of = {}, {}      # fid <-> id de l'essai en cours
+        self.rates = {}                        # ligne -> (heure, octets, texte vitesse)
         self.resume = {}    # (expéditeur, nom, taille) -> chemin d'enregistrement
+        self.resume_at = {}  # même clé -> heure de l'acceptation (reprise sans question limitée dans le temps)
         self.chats = {}     # pseudo -> [(moi?, texte, heure)]
         self.unread = {}    # pseudo -> nombre de messages non lus
+        self.unseen = {}    # pseudo -> ids de ses messages pas encore vus (accusé de lecture à envoyer)
         self.names = []     # personnes connectées, dans l'ordre de la liste
         self.current = None  # personne sélectionnée
         self.photos = {}    # pseudo -> photo de profil (40 px)
@@ -265,6 +291,7 @@ class App:
         self.tray_hint = False
         self.target = None   # (hôte, port) du serveur auquel on est connecté
         self.build()
+        self.load_jobs()  # envois pas finis la dernière fois : en pause, ils repartiront tout seuls
         self.start_tray()
         self.start_relay()
         self.connect()
@@ -272,6 +299,7 @@ class App:
         root.after(2000, self.check_update)
         root.after(REPUBLISH_EVERY * 1000, self.recheck_host)
         root.after(SERVER_WATCH_MS, self.watch_server)
+        root.bind("<FocusIn>", lambda _: self.flush_seen())  # on revient sur la fenêtre : « Vu » pour la discussion ouverte
 
     # -- construction de la fenêtre
     def build(self):
@@ -315,7 +343,25 @@ class App:
         side = tk.Frame(body, bg=C["panel"], width=230, padx=12, pady=12)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        label(side, "EN LIGNE", bg="panel", fg="muted", size=8, bold=True).pack(anchor="w", pady=(0, 6))
+        top_side = tk.Frame(side, bg=C["panel"])
+        top_side.pack(fill="x", pady=(0, 6))
+        label(top_side, "EN LIGNE", bg="panel", fg="muted", size=8, bold=True).pack(side="left")
+        refresh = label(top_side, "⟳ Actualiser", bg="panel", fg="accent", size=8, bold=True)
+        refresh.config(cursor="hand2")
+        refresh.pack(side="right")
+        refresh.bind("<Button-1>", lambda _: self.reconnect_now())
+        self.search = tk.StringVar()
+        self.search.trace_add("write", lambda *_: self.refresh_users())
+        ttk.Entry(side, textvariable=self.search).pack(fill="x")
+        label(side, "🔍 rechercher un surnom", bg="panel", fg="muted", size=8).pack(anchor="w", pady=(1, 6))
+        tabs = tk.Frame(side, bg=C["panel"])
+        tabs.pack(fill="x", pady=(0, 6))
+        self.view_btns = {}
+        for key, txt in (("friends", "★ Amis"), ("all", "Tout le monde")):
+            b = tk.Label(tabs, text=txt, font=(FONT, 9, "bold"), padx=8, pady=4, cursor="hand2")
+            b.pack(side="left", fill="x", expand=True, padx=(0, 4) if key == "friends" else 0)
+            b.bind("<Button-1>", lambda _, k=key: self.set_view(k))
+            self.view_btns[key] = b
         ttk.Button(side, text="⚙  Profil et paramètres", command=self.settings).pack(side="bottom", fill="x", pady=(8, 0))
         self.people = ScrollList(side, "panel")
         self.people.pack(fill="both", expand=True)
@@ -323,7 +369,13 @@ class App:
         trans = tk.Frame(body, bg=C["panel"], width=300, padx=12, pady=12)
         trans.pack(side="right", fill="y")
         trans.pack_propagate(False)
-        label(trans, "TRANSFERTS", bg="panel", fg="muted", size=8, bold=True).pack(anchor="w", pady=(0, 6))
+        top_trans = tk.Frame(trans, bg=C["panel"])
+        top_trans.pack(fill="x", pady=(0, 6))
+        label(top_trans, "TRANSFERTS", bg="panel", fg="muted", size=8, bold=True).pack(side="left")
+        clear = label(top_trans, "🗑 Vider", bg="panel", fg="accent", size=8, bold=True)
+        clear.config(cursor="hand2")
+        clear.pack(side="right")
+        clear.bind("<Button-1>", lambda _: self.clear_transfers())
         self.transfers = ScrollList(trans, "panel")
         self.transfers.pack(fill="both", expand=True)
 
@@ -406,7 +458,11 @@ class App:
     def pump(self):
         try:
             while True:
-                self.handle(self.q.get_nowait())
+                m = self.q.get_nowait()
+                try:
+                    self.handle(m)
+                except Exception as e:  # un message mal formé ne doit jamais figer la fenêtre
+                    print("message ignoré :", type(e).__name__, e)
         except queue.Empty:
             pass
         self.root.after(50, self.pump)
@@ -431,16 +487,30 @@ class App:
             me = self.client.nick if self.client else None
             self.names = [n for n in m["list"] if n != me]
             self.refresh_users()
+            self.resume_jobs()  # quelqu'un revient en ligne : ses envois en pause repartent
         elif t == "chat":
             self.add_msg(m["from"], False, str(m["text"]))
+            if isinstance(m.get("mid"), str):
+                self.unseen.setdefault(m["from"], []).append(m["mid"])
+                self.flush_seen()
             self.notify_msg(m["from"], str(m["text"]))
+        elif t == "seen":
+            ids = set(m.get("ids", []))
+            for msg in self.chats.get(m["from"], []):
+                if msg[0] is True and msg[3] in ids:
+                    msg[4] = "seen"
+            if m["from"] == self.current:
+                self.show_chat()
         elif t == "chat_gone":
             self.add_msg(m["who"], None, f"{m['who']} n'est plus connecté : message non remis")
         elif t == "offer":
             self.incoming(m)
         elif t == "decline":
-            self.outgoing.pop(m["id"], None)
-            self.set_row(m["id"], None, f"refusé par {m['from']}", "err")
+            fid = self.job_of.get(m["id"])
+            if fid:
+                self.drop_job(fid)
+            self.active.discard(fid or m["id"])
+            self.set_row(fid or m["id"], None, f"refusé par {m['from']}", "err")
         elif t == "gone":
             self.set_row(m["id"], None, f"{m['who']} n'est pas connecté — nouvel essai…")
             self.retry_later(m["id"])
@@ -460,14 +530,58 @@ class App:
             self.root.after(RETRY_MS, self.connect)
 
     # -- messagerie
+    # -- amis
+    def friends(self):
+        return self.cfg.setdefault("friends", [])
+
+    def save_config(self):
+        try:
+            CONFIG.write_text(json.dumps(self.cfg), encoding="utf-8")
+        except OSError:
+            pass  # on garde le réglage en mémoire pour cette session
+
+    def set_view(self, view):
+        self.cfg["view"] = view
+        self.save_config()
+        self.refresh_users()
+
+    def toggle_friend(self, nick):
+        f = self.friends()
+        f.remove(nick) if nick in f else f.append(nick)
+        self.save_config()
+        self.refresh_users()
+
+    def visible_names(self):
+        """Vue « Amis » : seulement les amis (+ qui nous écrit, + la discussion ouverte). Sans amis : tout le monde."""
+        f = self.friends()
+        only_friends = self.cfg.get("view", "friends") == "friends" and bool(f)
+        q = self.search.get().strip().lower()
+        return [n for n in self.names
+                if (not only_friends or n in f or self.unread.get(n) or n == self.current)
+                and (not q or q in n.lower())]
+
     def refresh_users(self):
-        """Une ligne par personne : photo, pseudo, bulle rouge des messages non lus."""
+        """Une ligne par personne : photo, pseudo, étoile ami, bulle rouge des messages non lus."""
         for w in self.people.inner.winfo_children():
             w.destroy()
-        if not self.names:
-            label(self.people.inner, "Personne d'autre en ligne pour l'instant.", bg="panel", fg="muted", size=9,
+        f = self.friends()
+        view = self.cfg.get("view", "friends") if f else "all"
+        for key, b in self.view_btns.items():
+            on = key == view
+            b.config(bg=C["accent"] if on else C["card"], fg="#FFFFFF" if on else C["muted"])
+        names = self.visible_names()
+        if not names:
+            if self.search.get().strip():
+                msg = "Aucun surnom ne correspond."
+            elif view == "friends":
+                msg = "Aucun ami en ligne. Passez sur « Tout le monde » et touchez ☆ pour ajouter un ami."
+            else:
+                msg = "Personne d'autre en ligne pour l'instant."
+            label(self.people.inner, msg, bg="panel", fg="muted", size=9,
                   wraplength=190, justify="left").pack(anchor="w", pady=4)
-        for n in self.names:
+        elif not f:
+            label(self.people.inner, "Astuce : ☆ ajoute un ami.", bg="panel", fg="muted", size=8).pack(anchor="w")
+        for n in names:
             sel = n == self.current
             bg = C["card"] if sel else C["panel"]
             row = tk.Frame(self.people.inner, bg=bg, padx=8, pady=6, cursor="hand2")
@@ -478,6 +592,10 @@ class App:
             draw_avatar(cv, n, self.photos.get(n), 40, online=True, bg="card" if sel else "panel")
             u = self.unread.get(n, 0)
             name = tk.Label(row, text=n, bg=bg, fg=C["text"], font=(FONT, 10, "bold" if u else "normal"), anchor="w")
+            star = tk.Label(row, text="★" if n in f else "☆", bg=bg, fg=C["accent"] if n in f else C["muted"],
+                            font=(FONT, 13), cursor="hand2")
+            star.pack(side="right")
+            star.bind("<Button-1>", lambda _, n=n: self.toggle_friend(n))
             name.pack(side="left", fill="x", expand=True, padx=8)
             parts = [row, cv, name]
             if u:
@@ -491,9 +609,36 @@ class App:
         self.show_chat(redraw=False)
         draw_avatar(self.me_cv, self.my_nick, self.photos.get(self.my_nick), 40, bg="bg")
 
+    # -- accusé de lecture, actualiser, vider
+    def flush_seen(self):
+        """« Vu » seulement si la fenêtre est au premier plan sur cette discussion."""
+        who = self.current
+        if not who or not self.client or not self.unseen.get(who) or not self.window_active():
+            return
+        ids, self.unseen[who] = self.unseen[who], []
+        try:
+            self.client.seen(who, ids)
+        except OSError:
+            pass
+
+    def reconnect_now(self):
+        """Bouton Actualiser : nouvelle connexion au serveur (et donc nouvelle liste des gens en ligne)."""
+        self.set_status("Actualisation…", "muted")
+        if self.client:
+            self.client.close()  # le lecteur signale la coupure -> reconnexion automatique
+        else:
+            self.connect()
+
+    def clear_transfers(self):
+        """Retire de la liste les transferts terminés ou échoués (ceux en cours restent)."""
+        for oid in [o for o in self.rows if o not in self.active and o not in self.jobs]:
+            bar, _ = self.rows.pop(oid)
+            bar.master.destroy()
+
     def select_user(self, nick):
         self.current = nick
         self.unread[nick] = 0
+        self.root.after(10, self.flush_seen)
         self.refresh_users()
         self.show_chat()
         self.entry.focus()
@@ -509,8 +654,8 @@ class App:
         if redraw:
             self.chat.show(self.chats.setdefault(n, []), f"Écrivez votre premier message à {n}.")
 
-    def add_msg(self, who, mine, text):
-        self.chats.setdefault(who, []).append((mine, text, time.strftime("%H:%M")))
+    def add_msg(self, who, mine, text, mid=None):
+        self.chats.setdefault(who, []).append([mine, text, time.strftime("%H:%M"), mid, "sent" if mine else ""])
         if who == self.current:
             self.show_chat()
         elif mine is False:
@@ -525,12 +670,12 @@ class App:
             messagebox.showinfo(APP, "Choisissez d'abord une personne connectée.")
             return
         try:
-            self.client.chat(self.current, text)
+            mid = self.client.chat(self.current, text)
         except OSError as e:
             messagebox.showerror(APP, f"Message non envoyé : {e}")
             return
         self.entry.delete(0, "end")
-        self.add_msg(self.current, True, text)
+        self.add_msg(self.current, True, text, mid)
 
     def send_avatar(self):
         b64 = avatar.load_avatar()
@@ -609,10 +754,20 @@ class App:
         self.root.destroy()
 
     # -- transferts
-    def add_row(self, oid, title):
+    def add_row(self, oid, title, cancel=False):
+        if oid in self.rows:  # ligne déjà là (reprise) : on la réutilise
+            self.active.add(oid)
+            return self.rows[oid]
         f = tk.Frame(self.transfers.inner, bg=C["card"], padx=10, pady=8)
         f.pack(fill="x", pady=(0, 8))
-        label(f, title, bg="card", size=9, bold=True, anchor="w", justify="left", wraplength=240).pack(fill="x")
+        head = tk.Frame(f, bg=C["card"])
+        head.pack(fill="x")
+        label(head, title, bg="card", size=9, bold=True, anchor="w", justify="left", wraplength=210).pack(side="left", fill="x")
+        if cancel:
+            x = label(head, "✕", bg="card", fg="muted", size=10, bold=True)
+            x.config(cursor="hand2")
+            x.pack(side="right")
+            x.bind("<Button-1>", lambda _: self.cancel_job(oid))
         bar = ttk.Progressbar(f, maximum=100)
         bar.pack(fill="x", pady=6)
         lbl = label(f, "", bg="card", fg="muted", size=8, anchor="w", justify="left", wraplength=240)
@@ -630,20 +785,48 @@ class App:
         if color in ("ok", "err"):
             self.active.discard(oid)
 
+    def rate_text(self, key, done, total):
+        """Vitesse et temps restant (mis à jour toutes les 2 s) : rapide si la connexion l'est, lent sinon."""
+        now = time.monotonic()
+        t0, d0, txt = self.rates.get(key, (now, done, ""))
+        if key not in self.rates:
+            self.rates[key] = (now, done, "")
+        elif now - t0 >= 2 and done >= d0:
+            speed = (done - d0) / (now - t0)
+            left = (total - done) / speed if speed > 0 else 0
+            eta = (f"{left:.0f} s" if left < 60 else f"{left / 60:.0f} min" if left < 3600
+                   else f"{left // 3600:.0f} h {left % 3600 / 60:.0f} min")
+            txt = f" — {human(speed)}/s, reste {eta}" if speed > 0 else ""
+            self.rates[key] = (now, done, txt)
+        return txt
+
     def progress(self, m):
+        oid = m["id"]
+        key = self.job_of.get(oid, oid)  # envoi : la ligne suit le fichier (fid), pas l'essai
         pct = 100 * m["done"] / m["total"] if m["total"] else 100
         if m["state"] == "run":
+            self.active.add(key)
             via = " — direct" if m["info"] == "direct" else " — via le serveur"
-            self.set_row(m["id"], pct, f"{pct:.0f} % — {human(m['done'])} / {human(m['total'])}{via}")
+            self.set_row(key, pct, f"{pct:.0f} % — {human(m['done'])} / {human(m['total'])}{via}"
+                                   f"{self.rate_text(key, m['done'], m['total'])}")
         elif m["state"] == "done":
-            self.set_row(m["id"], 100, "terminé ✔" + (f" → {m['info']}" if m["info"] else ""), "ok")
-            self.outgoing.pop(m["id"], None)
+            self.set_row(key, 100, "terminé ✔" + (f" → {m['info']}" if m["info"] else ""), "ok")
+            if oid in self.job_of:
+                self.drop_job(self.job_of[oid])
             self.resume = {k: v for k, v in self.resume.items() if v != m["info"]}
-        elif m["id"] in self.outgoing:
-            self.set_row(m["id"], pct, f"coupé à {pct:.0f} % — reprise automatique…")
-            self.retry_later(m["id"])
+            self.inbox = {k: v for k, v in self.inbox.items() if v.get("path") != m["info"]}
+            store.save(store.INBOX, self.inbox)
+        elif self.job_stopped(oid, f"coupé à {pct:.0f} %"):
+            pass
         else:
-            self.set_row(m["id"], None, f"échec : {m['info']}", "err")
+            self.set_row(key, pct, f"⏸ interrompu à {pct:.0f} % — reprendra tout seul quand l'expéditeur renverra")
+            self.active.discard(key)
+
+    # -- envois : file gardée sur le disque. Absent ou coupure -> pause ; retour -> reprise à l'octet près.
+    def load_jobs(self):
+        for fid, job in self.jobs.items():
+            self.add_row(fid, f"→ {job['to']} : {job['name']} ({human(job['size'])})", cancel=True)
+            self.pause_row(fid, f"en attente de {job['to']}")
 
     def send(self):
         if not self.client or self.current not in self.names:
@@ -653,41 +836,84 @@ class App:
         path = filedialog.askopenfilename(title=f"Fichier à envoyer à {to}")
         if not path:
             return
-        oid = self.client.offer(to, path)
-        self.outgoing[oid] = [to, path, 0]
-        self.add_row(oid, f"→ {to} : {os.path.basename(path)} ({human(os.path.getsize(path))})")
-        self.set_row(oid, 0, "en attente d'acceptation…")
-        self.add_msg(to, None, f"📎 {os.path.basename(path)} proposé")
+        fid, name, size = uuid.uuid4().hex, os.path.basename(path), os.path.getsize(path)
+        self.jobs[fid] = {"to": to, "path": path, "name": name, "size": size}
+        store.save(store.OUTBOX, self.jobs)
+        self.add_row(fid, f"→ {to} : {name} ({human(size)})", cancel=True)
+        self.add_msg(to, None, f"📎 {name} proposé")
+        self.start_job(fid)
 
-    def retry_later(self, oid):
-        job = self.outgoing.pop(oid, None)
-        if not job or job[2] >= MAX_RETRIES:
-            if job:
-                self.set_row(oid, None, "abandonné après trop de coupures", "err")
+    def start_job(self, fid):
+        job = self.jobs.get(fid)
+        if not job or fid in self.oid_of:
             return
-        self.root.after(RETRY_SEND_MS, lambda: self.resend(oid, job))
-
-    def resend(self, old, job):
-        """Re-propose le même fichier ; le destinataire reprend à partir de son .part."""
-        if not self.client:
-            self.root.after(RETRY_SEND_MS, lambda: self.resend(old, job))
+        if not os.path.exists(job["path"]) or os.path.getsize(job["path"]) != job["size"]:
+            self.drop_job(fid)
+            self.set_row(fid, None, f"fichier déplacé ou modifié : {job['path']}", "err")
+            return
+        if not self.client or job["to"] not in self.names:
+            self.pause_row(fid, f"{job['to']} n'est pas en ligne")
             return
         try:
-            new = self.client.offer(job[0], job[1])
+            oid = self.client.offer(job["to"], job["path"], fid)
         except OSError:
-            self.root.after(RETRY_SEND_MS, lambda: self.resend(old, job))
+            self.pause_row(fid, "connexion perdue")
             return
-        self.outgoing[new] = [job[0], job[1], job[2] + 1]
-        self.rows[new] = self.rows.pop(old)
-        self.active.discard(old)
-        self.active.add(new)
-        self.set_row(new, None, "reprise en cours…")
+        self.oid_of[fid], self.job_of[oid] = oid, fid
+        self.set_row(fid, None, "en attente d'acceptation…")
+
+    def pause_row(self, fid, why):
+        self.active.discard(fid)  # une pause ne bloque pas les mises à jour
+        self.set_row(fid, None, f"⏸ en pause — {why}. Reprise automatique dès que possible.")
+
+    def job_stopped(self, oid, why):
+        """Coupure ou absence : pause, puis nouvel essai (tout de suite si l'autre est toujours là)."""
+        fid = self.job_of.pop(oid, None)
+        if fid is None:
+            return False
+        self.oid_of.pop(fid, None)
+        if fid in self.jobs:
+            self.pause_row(fid, why)
+            self.root.after(RETRY_SEND_MS, lambda: self.start_job(fid))
+        return True
+
+    def resume_jobs(self):
+        for fid in list(self.jobs):
+            if fid not in self.oid_of and self.jobs[fid]["to"] in self.names:
+                self.start_job(fid)
+
+    def drop_job(self, fid):
+        self.jobs.pop(fid, None)
+        store.save(store.OUTBOX, self.jobs)
+        oid = self.oid_of.pop(fid, None)
+        if oid:
+            self.job_of.pop(oid, None)
+
+    def cancel_job(self, fid):
+        if fid in self.jobs:
+            self.drop_job(fid)
+            self.active.discard(fid)
+            self.set_row(fid, None, "annulé", "err")
 
     def incoming(self, m):
-        name = os.path.basename(str(m.get("name", "fichier")))  # nom venant du réseau : jamais de chemin
-        size = int(m.get("size", 0))
+        name = safe_file_name(m.get("name", "fichier"))  # nom venant du réseau : jamais de chemin ni de caractère caché
+        size = m.get("size")
+        if not isinstance(size, int) or size < 0:
+            return
+        fid = m.get("fid") if isinstance(m.get("fid"), str) and ID_RE.fullmatch(m["fid"]) else None
+        entry = self.inbox.get(fid) if fid else None
+        if entry and entry.get("from") == m["from"] and entry.get("size") == size \
+                and os.path.exists(entry["path"] + ".part"):
+            # même fichier (identifiant secret), déjà accepté : reprise sans redemander, même des jours après
+            self.add_row(m["id"], f"← {m['from']} : {name} ({human(size)}) — reprise")
+            try:
+                self.client.accept(dict(m, name=name, size=size), entry["path"])
+            except OSError as e:
+                self.set_row(m["id"], None, f"échec : {e}", "err")
+            return
         key = (m["from"], name, size)
-        if key in self.resume and os.path.exists(self.resume[key] + ".part"):
+        recent = time.monotonic() - self.resume_at.get(key, -1e9) < RESUME_WINDOW
+        if key in self.resume and recent and os.path.exists(self.resume[key] + ".part"):
             # déjà accepté avant la coupure : on reprend sans redemander
             self.add_row(m["id"], f"← {m['from']} : {name} ({human(size)}) — reprise")
             try:
@@ -698,16 +924,33 @@ class App:
         self.add_msg(m["from"], None, f"📎 {m['from']} propose {name} ({human(size)})")
         notify.play_sound()
         self.show_window()
-        if not messagebox.askyesno(APP, f"{m['from']} veut vous envoyer :\n\n{name} ({human(size)})\n\nAccepter ?"):
+        warn = ("\n\n⚠ C'est un PROGRAMME. Ne l'ouvrez que si vous connaissez et attendiez ce fichier :"
+                " un programme peut prendre le contrôle de l'ordinateur.") if is_dangerous(name) else ""
+        if not messagebox.askyesno(APP, f"{m['from']} veut vous envoyer :\n\n{name} ({human(size)}){warn}\n\nAccepter ?",
+                                   icon="warning" if warn else "question"):
             self.client.decline(m["id"], m["from"])
             return
         save = filedialog.asksaveasfilename(title="Enregistrer sous", initialfile=name)
+        if save:
+            try:
+                free = shutil.disk_usage(os.path.dirname(save) or ".").free
+            except OSError:
+                free = size
+            if free < size and not messagebox.askyesno(
+                    APP, f"Pas assez de place sur ce disque : {human(free)} libres pour {human(size)}.\n\n"
+                         "Continuer quand même ? (le transfert se mettra en pause quand le disque sera plein)",
+                    icon="warning"):
+                save = ""
         if not save or not self.client:
             if self.client:
                 self.client.decline(m["id"], m["from"])
             return
         self.add_row(m["id"], f"← {m['from']} : {name} ({human(size)})")
         self.resume[key] = save
+        self.resume_at[key] = time.monotonic()
+        if fid:
+            self.inbox[fid] = {"from": m["from"], "path": save, "name": name, "size": size}
+            store.save(store.INBOX, self.inbox)
         try:
             self.client.accept(dict(m, name=name, size=size), save)
         except OSError as e:
