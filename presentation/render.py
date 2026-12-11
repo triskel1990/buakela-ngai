@@ -144,7 +144,7 @@ def header(d, no, kicker, title, t, bullets=(), T=10.0, bx=120, wrap=620):
     n = max(1, len(bullets))
     span = max(1.0, T * 0.6)
     for k, b in enumerate(bullets):
-        ab = prog(t, 0.9 + k * span / n, 0.5)
+        ab = prog(t, on_beat(0.9 + k * span / n), 0.5)
         if ab <= 0:
             continue
         xo = (1 - ab) * 40
@@ -262,7 +262,7 @@ def paste_logo(img, ctx, cx, cy, size, a=1.0):
 def glow_paste(img, ctx, cx, cy, a, k=0.55, color=ACC):
     glow = ctx["glow"]
     img.paste(Image.new("RGB", glow.size, color), (int(cx - glow.size[0] // 2), int(cy - glow.size[1] // 2)),
-              glow.point(lambda v: int(v * a * k)))
+              glow.point(lambda v: int(v * a * k * (1 + 0.45 * SYNC["pulse"]))))
 
 
 def app_window(img, d, ctx, box, a=1.0, title="BUAKELA NGAI"):
@@ -340,7 +340,7 @@ def scene_intro(img, d, t, T, ctx):
     a = prog(t, 0.0, 1.0)
     glow_paste(img, ctx, 960, 300, a, 0.7)
     size = int(170 + 30 * a)
-    paste_logo(img, ctx, 960, 300, size, a)
+    paste_logo(img, ctx, 960, 300, size + int(12 * SYNC["pulse"]), a)
     w1, w2 = tw("BUAKELA ", 120, "b"), tw("NGAI", 120, "b")
     x0 = 960 - (w1 + w2) / 2
     text(d, (x0, 430 + (1 - a) * 30), "BUAKELA ", 120, TXT, a, "b")
@@ -735,7 +735,7 @@ def scene_maj(img, d, t, T, ctx):
 def scene_outro(img, d, t, T, ctx):
     a = prog(t, 0.0, 0.8)
     glow_paste(img, ctx, 960, 300, a, 0.65)
-    paste_logo(img, ctx, 960, 300, 190, a)
+    paste_logo(img, ctx, 960, 300, 190 + int(12 * SYNC["pulse"]), a)
     w1, w2 = tw("BUAKELA ", 110, "b"), tw("NGAI", 110, "b")
     x0 = 960 - (w1 + w2) / 2
     text(d, (x0, 420), "BUAKELA ", 110, TXT, a, "b")
@@ -749,6 +749,7 @@ def scene_outro(img, d, t, T, ctx):
     link = "https://github.com/triskel1990/buakela-ngai/releases/tag/v1.4.1"
     w = tw(link, 30, "sb") + 36
     chip(d, 960 - w / 2, 820 + (1 - a4) * 20, link, a4, ACC, TXT, 30, None)
+    text(d, (960, 940), "Musique : « Meeting Point » — fiftysounds.com", 20, DIM, a4, "r", "ma")
 
 
 # (scène, durée minimale en s) ; les voix se nomment presentation_00, _01… dans cet ordre
@@ -796,7 +797,7 @@ def ambience(img, d, ctx, idx, t, gt):
     for x0, y0, speed, size, ph in PARTICLES:
         y = (y0 - speed * gt) % (H + 40) - 20
         x = x0 + 18 * math.sin(gt * 0.3 + ph)
-        al = 0.10 + 0.30 * (0.5 + 0.5 * math.sin(gt * 1.3 + ph))
+        al = 0.10 + 0.30 * (0.5 + 0.5 * math.sin(gt * 1.3 + ph)) + 0.25 * SYNC["pulse"]
         d.ellipse((x - size, y - size, x + size, y + size), fill=rgba(ACCL, al))
     if 0.1 < t < 1.1 and idx > 0:  # balayage lumineux à l'ouverture de chaque scène
         k = ease((t - 0.1) / 1.0)
@@ -807,6 +808,7 @@ def ambience(img, d, ctx, idx, t, gt):
 
 
 def render_frame(bg, ctx, idx, t, T, gt, GT):
+    SYNC["pulse"] = pulse(gt)
     img = bg.copy()
     d = ImageDraw.Draw(img, "RGBA")
     ambience(img, d, ctx, idx, t, gt)
@@ -879,6 +881,63 @@ BEAT = 60.0 / BPM
 BAR = 4 * BEAT
 MELODY = (0, 2, 1, 2, 0, 1, 2, 1)
 
+# Synchro image/musique : p = durée d'un temps (s), off = 1er temps fort dans le fichier musique
+SYNC = {"p": BEAT, "off": 0.0, "pulse": 0.0}
+
+
+def custom_music_path():
+    return next((p for p in sorted(HERE.glob("musique.*")) if p.suffix.lower() in (".mp3", ".wav", ".m4a")), None)
+
+
+def analyze_music():
+    """Tempo + position des temps forts de musique.* (flux spectral, recherche fine période/phase)."""
+    src = custom_music_path()
+    if src is None:
+        return BEAT, 0.0
+    sr, hop = 11025, 128
+    tmp = SCRATCH / "music_analyse.wav"
+    subprocess.run([str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+                    "-ac", "1", "-ar", str(sr), "-sample_fmt", "s16", str(tmp)], check=True)
+    with wave.open(str(tmp)) as w:
+        x = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+    frames = np.lib.stride_tricks.sliding_window_view(x, 1024)[::hop] * np.hanning(1024)
+    spec = np.log1p(np.abs(np.fft.rfft(frames, axis=1)) * 10)
+    env = np.maximum(0, np.diff(spec, axis=0)).sum(axis=1)
+    env = np.maximum(0, env - moving_avg(env, 64))
+    rate = sr / hop
+    times = np.arange(len(env)) / rate
+    lo, hi = int(rate * 60 / 180), int(rate * 60 / 70)
+    ac = [float(np.dot(env[:-lag], env[lag:])) for lag in range(lo, hi)]
+    p0 = (lo + int(np.argmax(ac))) / rate
+    if p0 < 60 / 150:  # préfère un tempo entre 75 et 150 BPM
+        p0 *= 2 if p0 * 2 <= 60 / 75 else 1
+    best = (-1.0, p0, 0.0)
+    for p in np.linspace(p0 * 0.97, p0 * 1.03, 241):
+        beats_n = int((times[-1] - p) / p)
+        for ph in np.arange(0, p, 1 / rate):
+            s = float(np.interp(ph + p * np.arange(beats_n), times, env).sum())
+            if s > best[0]:
+                best = (s, p, ph)
+    _, p, ph = best
+    beats_n = int((times[-1] - ph) / p)
+    vals = np.interp(ph + p * np.arange(beats_n), times, env)
+    bar_k = int(np.argmax([vals[k::4].sum() for k in range(4)]))
+    off = ph + bar_k * p
+    print(f"musique : {60 / p:.2f} BPM, 1er temps fort à {off:.3f} s")
+    return p, off
+
+
+def on_beat(x):
+    """Arrondit un instant (dans la scène, qui commence sur un temps fort) au temps suivant."""
+    p = SYNC["p"]
+    return math.ceil(x / p - 1e-6) * p
+
+
+def pulse(gt):
+    p = SYNC["p"]
+    k = int(gt / p + 1e-6)
+    return math.exp(-(gt - k * p) * 7) * (1.0 if k % 4 == 0 else 0.55)
+
 
 def synth_music(n, sr):
     """Fond rythmé original (même recette que les vidéos Fulgur)."""
@@ -937,7 +996,7 @@ def synth_music(n, sr):
 
 
 def load_custom_music(n, sr):
-    src = next((p for p in sorted(HERE.glob("musique.*")) if p.suffix.lower() in (".mp3", ".wav", ".m4a")), None)
+    src = custom_music_path()
     if src is None:
         return None
     tmp = SCRATCH / "music_custom.wav"
@@ -945,6 +1004,12 @@ def load_custom_music(n, sr):
                     "-ac", "1", "-ar", str(sr), "-sample_fmt", "s16", str(tmp)], check=True)
     with wave.open(str(tmp)) as w:
         m = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+    m = m[int(SYNC["off"] * sr):]  # le 1er temps fort de la musique tombe à t = 0 de la vidéo
+    bar_n = int(4 * SYNC["p"] * sr)
+    m = m[:max(1, len(m) // bar_n) * bar_n]  # boucle sur des mesures entières : le rythme ne glisse pas
+    xf = int(0.05 * sr)
+    m[:xf] *= np.linspace(0, 1, xf)
+    m[-xf:] *= np.linspace(1, 0, xf)
     print(f"musique personnalisée : {src.name}")
     return np.tile(m, int(np.ceil(n / len(m))))[:n] / (np.max(np.abs(m)) + 1e-9)
 
@@ -994,7 +1059,11 @@ def main():
     voices = load_voices()
     durations = [max(MIN_DURATIONS[i], LEAD + len(v[1]) / (v[0].framerate * v[0].sampwidth * v[0].nchannels) + TAIL)
                  for i, v in enumerate(voices)]
-    durations = [round(x * FPS) / FPS for x in durations]
+    SYNC["p"], SYNC["off"] = analyze_music()
+    bar = 4 * SYNC["p"]
+    ends = np.cumsum([math.ceil(x / bar - 1e-6) * bar for x in durations])  # chaque scène = mesures entières
+    frames = np.round(ends * FPS).astype(int)
+    durations = list(np.diff(np.concatenate([[0], frames])) / FPS)  # pas de dérive cumulée
     GT = sum(durations)
     bg = make_background()
     ctx = {"logo": Image.open(ROOT / "assets" / "logo.png").convert("RGBA"), "glow": make_glow(),
