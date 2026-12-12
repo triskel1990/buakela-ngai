@@ -847,7 +847,7 @@ class App:
         pct = 100 * m["done"] / m["total"] if m["total"] else 100
         if m["state"] == "run":
             self.active.add(key)
-            via = " — direct" if m["info"] == "direct" else " — via le serveur"
+            via = f" — {m['info']}" if m["info"].startswith("direct") else " — via le serveur"
             self.set_row(key, pct, f"{pct:.0f} % — {human(m['done'])} / {human(m['total'])}{via}"
                                    f"{self.rate_text(key, m['done'], m['total'])}")
         elif m["state"] == "done":

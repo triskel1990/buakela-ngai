@@ -55,6 +55,7 @@ RESERVE_CHECK = 30  # s : serveur en réserve, vérifie que le serveur actif ré
 REPUBLISH_EVERY = 300  # s : l'annuaire garde les messages 12 h, et le réseau peut ne pas être prêt au démarrage
 SERVER_LOG = Path.home() / ".buakela_ngai_server.log"
 P2P = os.environ.get("BUAKELA_NO_P2P") != "1"  # mode direct pair-à-pair (repli automatique sur le serveur)
+LAN = P2P  # direct sur le même réseau local (TCP), essayé avant tout le reste
 
 
 def send_json(sock, obj, lock=None):
@@ -511,6 +512,7 @@ class Client:
         """Annonce nos adresses directes ; l'expéditeur répond "p2p" (direct) ou "relay" (serveur)."""
         old = self.receiving.get(save_path)
         if old is not None:  # coupure sans fermeture (Wi-Fi coupé) : l'ancienne réception attend encore, on l'arrête
+            self.receiving.pop(save_path, None)  # sous Windows, shutdown ne réveille pas toujours recv : elle le verra ici
             try:
                 old.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -523,13 +525,17 @@ class Client:
         offset = os.path.getsize(part) if os.path.exists(part) else 0
         if offset > int(offer["size"]):
             offset = 0
-        oid, total, sock = offer["id"], int(offer["size"]), None
+        oid, total, sock, lan = offer["id"], int(offer["size"]), None, None
         try:
             cands = []
             if P2P:
                 sock = p2p.make_socket()
                 cands = p2p.candidates(sock)
-            self._send({"t": "accept", "id": oid, "to": offer["from"], "offset": offset, "cands": cands})
+            acc = {"t": "accept", "id": oid, "to": offer["from"], "offset": offset, "cands": cands}
+            lan, tcp = lan_listen(oid, q)
+            if tcp:
+                acc["tcp"] = tcp  # même Wi-Fi : l'expéditeur se connecte directement ici (vitesse du réseau local)
+            self._send(acc)
             msg = q.get(timeout=PAIR_TIMEOUT)
             if msg["t"] == "p2p" and sock:
                 try:
@@ -537,12 +543,15 @@ class Client:
                     return
                 except p2p.DirectUnavailable:
                     msg = q.get(timeout=PAIR_TIMEOUT)  # l'expéditeur va annoncer le repli
-            if msg["t"] != "relay":
+            if msg["t"] == "tcp":
+                d, how = msg["sock"], "direct (Wi-Fi)"
+            elif msg["t"] == "relay":
+                d, how = self._data_sock(oid, "recv"), ""
+            else:
                 raise ConnectionError("négociation impossible")
-            d = self._data_sock(oid, "recv")
             self.receiving[save_path] = d
             try:
-                self._recv_file(d, offer, save_path, offset)
+                self._recv_file(d, offer, save_path, offset, how)
             finally:
                 if self.receiving.get(save_path) is d:
                     self.receiving.pop(save_path, None)
@@ -552,6 +561,8 @@ class Client:
             self.signals.pop(oid, None)
             if sock:
                 sock.close()
+            if lan:
+                lan.close()
 
     def _recv_direct(self, sock, msg, offer, save_path, offset, q):
         oid, total = offer["id"], int(offer["size"])
@@ -566,6 +577,10 @@ class Client:
     def _send_flow(self, msg, path, offset):
         """Essaie le direct si le destinataire a donné ses adresses, sinon (ou en cas d'échec) le serveur."""
         oid, peer, total = msg["id"], msg["from"], os.path.getsize(path)
+        d = lan_connect(oid, msg.get("tcp"))
+        if d:
+            self._send_file(oid, path, offset, d, "direct (Wi-Fi)")
+            return
         cands = p2p.valid_cands(msg.get("cands"))
         if P2P and cands:
             sock = p2p.make_socket()
@@ -600,11 +615,11 @@ class Client:
         self.on_event({"t": "progress", "id": oid, "done": done,
                        "total": total, "state": state, "info": extra})
 
-    def _send_file(self, oid, path, offset=0):
+    def _send_file(self, oid, path, offset=0, d=None, how=""):
         total = os.path.getsize(path)
         sent, last = offset, 0.0
         try:
-            d = self._data_sock(oid, "send")
+            d = d or self._data_sock(oid, "send")
             with d, open(path, "rb") as f:
                 f.seek(offset)
                 while chunk := f.read(CHUNK):
@@ -612,7 +627,7 @@ class Client:
                     sent += len(chunk)
                     if time.monotonic() - last > 0.1:
                         last = time.monotonic()
-                        self._progress(oid, sent, total, "run")
+                        self._progress(oid, sent, total, "run", how)
                 # Pas de demi-fermeture : à travers le tunnel, la « fin » pouvait doubler les derniers octets
                 # (fichier reçu incomplet de 4 octets). Le destinataire compte les octets et répond OK.
                 d.settimeout(ACK_TIMEOUT)
@@ -624,22 +639,31 @@ class Client:
         except OSError as e:
             self._progress(oid, sent, total, "fail", str(e))
 
-    def _recv_file(self, d, offer, save_path, offset=0):
+    def _recv_file(self, d, offer, save_path, offset=0, how=""):
         oid, total = offer["id"], int(offer["size"])
         part = save_path + ".part"
-        got, last = offset, 0.0
+        got, last, idle = offset, 0.0, 0
         try:
             with d, open(part, "ab" if offset else "wb") as f:
+                d.settimeout(1)  # on vérifie chaque seconde qu'une reprise ne nous a pas remplacés
                 while got < total:
-                    chunk = d.recv(min(CHUNK, total - got))
+                    try:
+                        chunk = d.recv(min(CHUNK, total - got))
+                    except socket.timeout:
+                        idle += 1
+                        if idle >= PAIR_TIMEOUT or self.receiving.get(save_path) is not d:
+                            break
+                        continue
+                    idle = 0
                     if not chunk:
                         break
                     f.write(chunk)
                     got += len(chunk)
                     if time.monotonic() - last > 0.1:
                         last = time.monotonic()
-                        self._progress(oid, got, total, "run")
+                        self._progress(oid, got, total, "run", how)
                 if got == total:
+                    d.settimeout(PAIR_TIMEOUT)
                     d.sendall(b"OK")
             if got != total:
                 raise ConnectionError("transfert interrompu")
@@ -648,6 +672,63 @@ class Client:
         except OSError as e:
             # le .part est gardé : le prochain envoi du même fichier reprendra ici
             self._progress(oid, got, total, "fail", str(e))
+
+
+LAN_CONNECT = 2  # s pour joindre l'autre appareil sur le réseau local, sinon on passe par internet
+
+
+def lan_listen(oid, q):
+    """Destinataire : écoute une connexion directe du même réseau local. La socket validée arrive dans q ({"t": "tcp"})."""
+    if not LAN:
+        return None, []
+    try:
+        ip = p2p.local_ip()
+        srv = socket.create_server(("0.0.0.0", 0))
+    except OSError:
+        return None, []
+    srv.settimeout(PAIR_TIMEOUT)
+
+    def wait():
+        with srv:
+            for _ in range(8):  # quelques essais : un inconnu du réseau ne bloque pas l'attente
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return  # délai dépassé, ou fermé : le transfert passe par un autre chemin
+                try:
+                    c.settimeout(5)
+                    h = read_line_raw(c)
+                    if h.get("t") == "data" and h.get("id") == oid:  # seul l'expéditeur connaît cet id secret
+                        send_json(c, {"t": "go", "id": oid})
+                        c.settimeout(PAIR_TIMEOUT)
+                        q.put({"t": "tcp", "sock": c})
+                        return
+                except (OSError, ValueError):
+                    pass
+                c.close()
+
+    threading.Thread(target=wait, daemon=True).start()
+    return srv, [[ip, srv.getsockname()[1]]]
+
+
+def lan_connect(oid, raw):
+    """Expéditeur : socket directe vers le destinataire s'il est sur le même réseau local, sinon None."""
+    for addr in p2p.valid_cands(raw):
+        try:
+            d = socket.create_connection(addr, timeout=LAN_CONNECT)
+        except OSError:
+            continue
+        try:
+            d.settimeout(5)
+            send_json(d, {"t": "data", "id": oid, "role": "send"})
+            r = read_line_raw(d)  # on attend sa réponse : même adresse privée chez un autre appareil -> pas d'envoi
+            if r.get("t") == "go" and r.get("id") == oid:
+                d.settimeout(PAIR_TIMEOUT)
+                return d
+        except (OSError, ValueError):
+            pass
+        d.close()
+    return None
 
 
 def human(n):

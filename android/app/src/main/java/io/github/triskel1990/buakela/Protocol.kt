@@ -7,8 +7,12 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.UUID
@@ -193,15 +197,17 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
         return d
     }
 
-    /** Expéditeur : on passe toujours par le serveur (pas de mode direct sur Android pour l'instant). */
+    /** Expéditeur : en direct si le destinataire est sur le même réseau local, sinon par le serveur. */
     private fun sendFlow(m: JSONObject, o: Outgoing) {
         val id = m.getString("id")
         var offset = m.optLong("offset", 0)
         if (offset < 0 || offset > o.size) offset = 0 // valeur reçue du réseau : on ne lui fait pas confiance
         var sent = offset
         try {
-            send(JSONObject().put("t", "relay").put("id", id).put("to", m.getString("from")))
-            dataSock(id, "send").use { d ->
+            val direct = lanConnect(id, m.optJSONArray("tcp"))
+            val how = if (direct != null) LAN_INFO else ""
+            if (direct == null) send(JSONObject().put("t", "relay").put("id", id).put("to", m.getString("from")))
+            (direct ?: dataSock(id, "send")).use { d ->
                 o.open().use { inp ->
                     var skip = offset
                     while (skip > 0) {
@@ -219,7 +225,7 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
                         sent += n
                         if (System.currentTimeMillis() - last > 200) {
                             last = System.currentTimeMillis()
-                            progress(id, sent, o.size, "run")
+                            progress(id, sent, o.size, "run", how)
                         }
                     }
                     dout.flush()
@@ -250,13 +256,23 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
         val id = offer.getString("id")
         val total = offer.getLong("size")
         var got = offset.coerceIn(0, total)
+        val direct = java.util.concurrent.atomic.AtomicReference<Socket?>()
+        var lan: ServerSocket? = null
         try {
-            send(JSONObject().put("t", "accept").put("id", id).put("to", offer.getString("from"))
-                .put("offset", got).put("cands", JSONArray()))
+            val acc = JSONObject().put("t", "accept").put("id", id).put("to", offer.getString("from"))
+                .put("offset", got).put("cands", JSONArray())
+            lan = lanListen(id, q, direct)
+            lanIp()?.let { ip -> if (lan != null) acc.put("tcp", JSONArray().put(JSONArray().put(ip).put(lan.localPort))) }
+            send(acc)
             var msg = q.poll(PAIR_TIMEOUT_S, TimeUnit.SECONDS) ?: throw IOException("délai dépassé")
             if (msg.optString("t") == "p2p") msg = q.poll(PAIR_TIMEOUT_S, TimeUnit.SECONDS) ?: throw IOException("délai dépassé")
-            if (msg.optString("t") != "relay") throw IOException("négociation impossible")
-            dataSock(id, "recv").use { d ->
+            val d = when (msg.optString("t")) {
+                "tcp" -> direct.get() ?: throw IOException("négociation impossible")
+                "relay" -> dataSock(id, "recv")
+                else -> throw IOException("négociation impossible")
+            }
+            val how = if (msg.optString("t") == "tcp") LAN_INFO else ""
+            d.use { d ->
                 sink().use { f ->
                     val inp = d.getInputStream()
                     val buf = ByteArray(CHUNK)
@@ -268,7 +284,7 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
                         got += n
                         if (System.currentTimeMillis() - last > 200) {
                             last = System.currentTimeMillis()
-                            progress(id, got, total, "run")
+                            progress(id, got, total, "run", how)
                         }
                     }
                     f.flush()
@@ -281,8 +297,75 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
             progress(id, got, total, "fail", e.message ?: "erreur réseau")
         } finally {
             signals.remove(id)
+            runCatching { lan?.close() }
         }
     }
+
+    /** Destinataire : écoute une connexion directe du même réseau local ; la socket validée -> [direct], puis {"t":"tcp"} dans q. */
+    private fun lanListen(id: String, q: LinkedBlockingQueue<JSONObject>, direct: java.util.concurrent.atomic.AtomicReference<Socket?>): ServerSocket? {
+        val srv = runCatching { ServerSocket(0) }.getOrNull() ?: return null
+        srv.soTimeout = (PAIR_TIMEOUT_S * 1000).toInt()
+        Thread({
+            srv.use {
+                repeat(8) {  // quelques essais : un inconnu du réseau ne bloque pas l'attente
+                    val c = try { srv.accept() } catch (_: IOException) { return@Thread }
+                    try {
+                        c.soTimeout = 5_000
+                        val h = JSONObject(readLineBounded(c.getInputStream()) ?: "{}")
+                        if (h.optString("t") == "data" && h.optString("id") == id) {  // seul l'expéditeur connaît cet id secret
+                            c.getOutputStream().write((JSONObject().put("t", "go").put("id", id).toString() + "\n").toByteArray())
+                            c.soTimeout = (PAIR_TIMEOUT_S * 1000).toInt()
+                            direct.set(c)
+                            q.put(JSONObject().put("t", "tcp"))
+                            return@Thread
+                        }
+                    } catch (_: Exception) {
+                    }
+                    runCatching { c.close() }
+                }
+            }
+        }, "buakela-direct").apply { isDaemon = true }.start()
+        return srv
+    }
+}
+
+internal const val LAN_INFO = "direct (Wi-Fi)"
+private const val LAN_CONNECT_MS = 2_000
+
+/** Adresse de cet appareil sur le réseau local (aucun paquet envoyé : choisit juste l'interface). */
+internal fun lanIp(): String? = runCatching {
+    DatagramSocket().use { s ->
+        s.connect(InetAddress.getByName("192.0.2.1"), 80)
+        (s.localAddress as? Inet4Address)?.takeIf { !it.isAnyLocalAddress && !it.isLoopbackAddress }?.hostAddress
+    }
+}.getOrNull()
+
+private val IPV4_RE = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+
+/** Expéditeur : socket directe vers le destinataire s'il est sur le même réseau local, sinon null. */
+internal fun lanConnect(id: String, raw: JSONArray?): Socket? {
+    for (i in 0 until minOf(raw?.length() ?: 0, 4)) {
+        val c = raw!!.optJSONArray(i) ?: continue
+        val ip = c.optString(0)
+        val port = c.optInt(1, -1)
+        if (!IPV4_RE.matches(ip) || port !in 1..65535) continue  // vient du réseau : IPv4 littérale seulement (pas de DNS)
+        val a = runCatching { InetAddress.getByName(ip) }.getOrNull() ?: continue
+        if (a.isLoopbackAddress || a.isLinkLocalAddress || a.isMulticastAddress || a.isAnyLocalAddress) continue
+        val d = Socket()
+        try {
+            d.connect(InetSocketAddress(a, port), LAN_CONNECT_MS)
+            d.soTimeout = 5_000
+            d.getOutputStream().write((JSONObject().put("t", "data").put("id", id).put("role", "send").toString() + "\n").toByteArray())
+            val r = JSONObject(readLineBounded(d.getInputStream()) ?: "{}")
+            if (r.optString("t") == "go" && r.optString("id") == id) {  // même adresse privée chez un autre appareil -> pas d'envoi
+                d.soTimeout = (PAIR_TIMEOUT_S * 1000).toInt()
+                return d
+            }
+        } catch (_: Exception) {
+        }
+        runCatching { d.close() }
+    }
+    return null
 }
 
 private fun InputStream.readNBytesCompat(n: Int): ByteArray {

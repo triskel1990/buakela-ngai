@@ -9,7 +9,7 @@ import p2p
 import transfert
 from transfert import Client, Relay
 
-transfert.P2P = False  # tests 1-4 : passage par le serveur
+transfert.P2P = transfert.LAN = False  # tests 1-4 : passage par le serveur
 
 
 def sha(p):
@@ -209,6 +209,25 @@ m = wait(qb, lambda m: m["t"] == "progress" and m["state"] in ("done", "fail"), 
 assert m["state"] == "done" and sha(src) == sha(dst2), m
 p2p.candidates = real
 print("direct impossible -> repli sur le serveur : OK")
+
+# 6b. même Wi-Fi : direct en TCP sur le réseau local (le plus rapide), y compris la reprise d'un envoi coupé
+transfert.LAN = True
+for name, part in (("lan.bin", 0), ("lan_reprise.bin", 20 * 1024 * 1024)):
+    dst = os.path.join(tmp, name)
+    if part:
+        with open(big, "rb") as f, open(dst + ".part", "wb") as g:
+            g.write(f.read(part))  # moitié déjà reçue avant une coupure
+    oid = a.offer("Bob", big)
+    off = wait(qb, lambda m: m["t"] == "offer" and m["id"] == oid)
+    t0 = time.time()
+    b.accept(off, dst)
+    modes_b, modes_a = set(), set()
+    m = wait(qb, lambda m: (m["t"] == "progress" and modes_b.add(m["info"])) or (m["t"] == "progress" and m["state"] in ("done", "fail")), 120)
+    assert m["state"] == "done", m
+    wait(qa, lambda m: m["t"] == "progress" and m["id"] == oid and (modes_a.add(m["info"]) or m["state"] == "done"))
+    assert "direct (Wi-Fi)" in modes_b and "direct (Wi-Fi)" in modes_a and sha(big) == sha(dst), (modes_a, modes_b)
+    dt = time.time() - t0
+    print(f"50 Mo en direct sur le réseau local{' (reprise à 20 Mo)' if part else ''}, SHA256 identique : OK ({dt:.1f} s, {50 / dt:.0f} Mo/s)")
 
 # 7. accusé de lecture
 mid = a.chat("Bob", "tu as vu ?")

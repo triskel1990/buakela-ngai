@@ -45,6 +45,9 @@ class RelayTest {
         assertEquals("x.bin", off.getString("name"))
         val sink = ByteArrayOutputStream()
         b.accept(off) { sink }
+        // même réseau local : le fichier va directement de A à B, sans passer par le serveur
+        assertEquals(LAN_INFO, waitFor(qa) { it.optString("t") == "progress" && it.optString("id") == id }.getString("info"))
+        assertEquals(LAN_INFO, waitFor(qb) { it.optString("t") == "progress" }.getString("info"))
         assertEquals("done", waitFor(qa) { it.optString("t") == "progress" && it.optString("id") == id && it.optString("state") != "run" }.getString("state"))
         waitFor(qb) { it.optString("t") == "progress" && it.optString("state") == "done" }
         assertArrayEquals(data, sink.toByteArray())

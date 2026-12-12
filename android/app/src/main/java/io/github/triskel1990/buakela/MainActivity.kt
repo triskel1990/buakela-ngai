@@ -319,7 +319,7 @@ class MainActivity : Activity() {
             progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
         })
         val (label, color) = when (t.state) {
-            "run" -> "$pct % — ${human(t.done)} / ${human(t.total)}" + speedText(t) to MUTED
+            "run" -> "$pct % — ${human(t.done)} / ${human(t.total)}" + (if (t.info.isNotEmpty()) " — ${t.info}" else "") + speedText(t) to MUTED
             "done" -> "terminé ✔ " + t.info to OK
             "fail" -> "échec : " + t.info to ERR
             else -> t.info to MUTED
