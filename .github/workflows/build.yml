@@ -72,7 +72,6 @@ jobs:
 
   linux-binary:
     needs: test
-    if: github.event_name == 'release'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +85,12 @@ jobs:
           python -m PyInstaller --noconfirm --onefile --windowed --name BUAKELA-NGAI-linux
           --add-data "assets:assets" --collect-binaries aioquic --collect-binaries pylsqpack
           --hidden-import pystray._xorg transfert.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binary
+          path: dist/BUAKELA-NGAI-linux
       - name: Ajouter à la Release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" dist/BUAKELA-NGAI-linux --clobber
