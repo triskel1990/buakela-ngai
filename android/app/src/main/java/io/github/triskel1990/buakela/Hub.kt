@@ -206,6 +206,10 @@ object Hub {
                 val list = m.optJSONArray("list")
                 users.clear()
                 for (i in 0 until (list?.length() ?: 0)) list!!.optString(i).takeIf { it != myNick }?.let { users.add(it) }
+                for (id in awaiting.toList()) {  // offre envoyée à quelqu'un qui est parti : perdue, on la refera
+                    val to = jobOf[id]?.let { jobs[it] }?.optString("to") ?: continue
+                    if (to !in users) jobStopped(id, "$to n'est pas en ligne")
+                }
                 resumeJobs()  // quelqu'un revient en ligne : ses envois en pause repartent
             }
             "profile" -> decodeAvatar(m.optString("avatar"))?.let { photos[m.optString("nick")] = it }
@@ -245,7 +249,9 @@ object Hub {
                 updateLocks()
             }
             "progress" -> progress(m)
+            "accept" -> awaiting.remove(m.optString("id"))
             "disconnected" -> {
+                for (id in awaiting.toList()) jobStopped(id, "connexion perdue")  // offres mortes avec la connexion
                 client = null
                 users.clear()
                 status = "Déconnecté — reconnexion…"
@@ -259,6 +265,8 @@ object Hub {
     private val jobs = mutableMapOf<String, JSONObject>()
     private val jobOf = mutableMapOf<String, String>()  // id de l'essai -> fid
     private val oidOf = mutableMapOf<String, String>()  // fid -> id de l'essai
+    private val awaiting = mutableSetOf<String>()  // essais d'envoi pas encore acceptés (à refaire si l'autre disparaît)
+    private val recvKey = mutableMapOf<String, String>()  // id de l'essai reçu -> ligne (une seule ligne par fichier)
     private const val RETRY_DELAY_MS = 3000L
     private val FID_RE = Regex("^[0-9a-f]{32}$")
 
@@ -294,7 +302,8 @@ object Hub {
         Thread {
             val id = runCatching { c.offer(o, fid) }.getOrNull()
             main.post {
-                if (id == null) { oidOf.remove(fid); pause(fid, "connexion perdue") } else { oidOf[fid] = id; jobOf[id] = fid }
+                if (id == null) { oidOf.remove(fid); pause(fid, "connexion perdue") }
+                else { oidOf[fid] = id; jobOf[id] = fid; awaiting.add(id) }
                 refresh()
             }
         }.start()
@@ -302,6 +311,7 @@ object Hub {
 
     /** Coupure ou absence : pause puis nouvel essai (tout de suite si l'autre est toujours là). */
     private fun jobStopped(id: String, why: String): Boolean {
+        awaiting.remove(id)
         val fid = jobOf.remove(id) ?: return false
         oidOf.remove(fid)
         if (fid in jobs) {
@@ -345,7 +355,10 @@ object Hub {
         val c = client ?: return false
         val id = m.optString("id")
         saving[id] = uri
-        transfers[id] = Transfer("← ${m.optString("from")} : ${safeName(m)} — reprise", true).also { it.total = m.optLong("size"); it.done = have }
+        val key = "r:$fid"  // on continue sur la même ligne, pas une nouvelle en bas
+        recvKey[id] = key
+        val t = transfers[key] ?: Transfer("← ${m.optString("from")} : ${safeName(m)} (${human(m.optLong("size"))})", true)
+        transfers[key] = t.also { it.total = m.optLong("size"); it.done = have; it.state = "run"; it.info = "reprise…" }
         c.accept(m, have) { app.contentResolver.openOutputStream(uri, "wa") ?: throw IOException("enregistrement impossible") }
         return true
     }
@@ -367,7 +380,8 @@ object Hub {
 
     private fun progress(m: JSONObject) {
         val id = m.optString("id")
-        val key = jobOf[id] ?: id  // envoi : la ligne suit le fichier, pas l'essai
+        awaiting.remove(id)
+        val key = jobOf[id] ?: recvKey[id] ?: id  // la ligne suit le fichier, pas l'essai
         val t = transfers[key] ?: return
         t.done = m.optLong("done"); t.total = m.optLong("total"); t.state = m.optString("state"); t.info = m.optString("info")
         if (t.state == "run") {
@@ -452,7 +466,9 @@ object Hub {
         m.optString("fid").takeIf { FID_RE.matches(it) }?.let { fid ->  // pour reprendre après une coupure
             saveInbox(inbox().put(fid, JSONObject().put("from", from).put("uri", uri.toString()).put("size", m.optLong("size"))))
         }
-        transfers[id] = Transfer("← $from : $name (${human(m.optLong("size"))})", true).also { it.total = m.optLong("size") }
+        val key = m.optString("fid").takeIf { FID_RE.matches(it) }?.let { "r:$it" } ?: id
+        recvKey[id] = key
+        transfers[key] = Transfer("← $from : $name (${human(m.optLong("size"))})", true).also { it.total = m.optLong("size") }
         c.accept(m, 0) { app.contentResolver.openOutputStream(uri) ?: throw IOException("enregistrement impossible") }
         refresh()
     }
