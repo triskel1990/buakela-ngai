@@ -14,6 +14,8 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Handler
@@ -22,8 +24,10 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -85,6 +89,8 @@ object Hub {
         nm.createNotificationChannel(NotificationChannel(CH_MSG, "Messages", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_SERVICE, "Connexion", NotificationManager.IMPORTANCE_MIN))
         myAvatar?.let { decodeAvatar(it) }?.let { photos[nick] = it }
+        loadChats()
+        watchNetwork()
         loadJobs()
         updateLocks()
         Thread({ connectLoop() }, "buakela-connexion").apply { isDaemon = true }.start()
@@ -193,7 +199,200 @@ object Hub {
 
     fun refresh() { ui?.invoke() }
 
-    private fun now() = SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date())
+    private fun now() = SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE).format(Date())
+
+    /** Wi-Fi <-> 4G, ou réseau retrouvé après la veille : reconnexion tout de suite (sinon on attendait 80 s
+     *  qu'un battement manque, et on restait « hors ligne » entre-temps). */
+    private fun watchNetwork() {
+        runCatching {
+            app.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                private var last: Network? = null
+                override fun onAvailable(network: Network) {
+                    val prev = last
+                    last = network
+                    if (prev != null && prev != network) main.post { reconnect() }
+                }
+                override fun onLost(network: Network) {
+                    if (network == last) main.post { reconnect() }
+                }
+            })
+        }
+    }
+
+    // ---- discussions gardées sur le téléphone ; 🗑 les range dans les archives (jamais perdues sans le vouloir)
+    private val chatsFile get() = File(app.filesDir, "chats.json")
+    private val archiveFile get() = File(app.filesDir, "archive.json")
+    private var chatsDirty = false
+
+    private fun msgsToJson(l: List<Msg>) = JSONArray().apply {
+        for (m in l) put(JSONArray().put(m.mine ?: JSONObject.NULL).put(m.text).put(m.time).put(m.mid ?: JSONObject.NULL).put(m.seen))
+    }
+
+    private fun msgsFromJson(a: JSONArray?): MutableList<Msg> {
+        val out = mutableListOf<Msg>()
+        for (i in 0 until (a?.length() ?: 0)) {
+            val x = a!!.optJSONArray(i) ?: continue
+            val mine = if (x.isNull(0)) null else x.optBoolean(0)
+            out.add(Msg(mine, x.optString(1), x.optString(2), if (x.isNull(3)) null else x.optString(3)).also { it.seen = x.optBoolean(4) })
+        }
+        return out
+    }
+
+    private fun readJson(f: File) = runCatching { JSONObject(f.readText()) }.getOrNull() ?: JSONObject()
+
+    private fun writeJson(f: File, o: JSONObject) {
+        runCatching {
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(o.toString())
+            tmp.renameTo(f)  // écrit d'un bloc : jamais de fichier à moitié écrit
+        }
+    }
+
+    private fun loadChats() {
+        val o = readJson(chatsFile)
+        for (who in o.keys()) chats[who] = msgsFromJson(o.optJSONArray(who))
+    }
+
+    private fun saveChatsSoon() {
+        if (chatsDirty) return
+        chatsDirty = true
+        main.postDelayed({
+            chatsDirty = false
+            val o = JSONObject()
+            for ((who, l) in chats) if (l.isNotEmpty()) o.put(who, msgsToJson(l))
+            writeJson(chatsFile, o)
+        }, 1500)
+    }
+
+    fun archiveChat(who: String) {
+        val l = chats.remove(who) ?: return
+        val a = readJson(archiveFile)
+        a.put(newId(), JSONObject().put("who", who).put("at", SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date()))
+            .put("msgs", msgsToJson(l)))
+        writeJson(archiveFile, a)
+        unread.remove(who)
+        saveChatsSoon()
+        refresh()
+    }
+
+    /** (id, pseudo, date, nombre de messages), les plus récentes d'abord. */
+    fun archives(): List<List<String>> {
+        val a = readJson(archiveFile)
+        return a.keys().asSequence().map { id ->
+            val e = a.optJSONObject(id) ?: JSONObject()
+            listOf(id, e.optString("who"), e.optString("at"), (e.optJSONArray("msgs")?.length() ?: 0).toString())
+        }.sortedByDescending { it[2].split(" ").let { d -> d[0].split("/").reversed().joinToString("") + d.getOrElse(1) { "" } } }.toList()
+    }
+
+    fun archiveText(id: String): String {
+        val e = readJson(archiveFile).optJSONObject(id) ?: return ""
+        val who = e.optString("who")
+        return msgsFromJson(e.optJSONArray("msgs")).joinToString("\n\n") { m ->
+            "${m.time} — " + when (m.mine) { true -> "moi"; false -> who; null -> "•" } + " : " + m.text
+        }
+    }
+
+    fun restoreArchive(id: String) {
+        val a = readJson(archiveFile)
+        val e = a.optJSONObject(id) ?: return
+        val who = e.optString("who")
+        chats[who] = (msgsFromJson(e.optJSONArray("msgs")) + chats[who].orEmpty()).toMutableList()
+        a.remove(id)
+        writeJson(archiveFile, a)
+        saveChatsSoon()
+        refresh()
+    }
+
+    fun deleteArchive(id: String) {
+        val a = readJson(archiveFile)
+        a.remove(id)
+        writeJson(archiveFile, a)
+    }
+
+    // ---- fichiers partagés sur le profil : qui ouvre mon profil les télécharge, tant que ce téléphone est en ligne
+    private val myShares: JSONObject get() = runCatching { JSONObject(prefs.getString("shares", "{}") ?: "{}") }.getOrNull() ?: JSONObject()
+    private val shareWaits = HashMap<String, (JSONArray?) -> Unit>()  // demande -> écran qui attend la liste
+    private val dlReqs = HashMap<String, String>()  // demande de téléchargement -> propriétaire (son envoi est accepté tout seul)
+
+    private fun sizeOf(uri: Uri): Long = runCatching {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
+
+    fun addShare(uri: Uri) {
+        runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        var name = "fichier"
+        runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) name = it.getString(0) ?: name
+            }
+        }
+        val o = myShares
+        if (o.length() >= 200 || o.keys().asSequence().any { o.optJSONObject(it)?.optString("uri") == uri.toString() }) return
+        o.put(newId(), JSONObject().put("uri", uri.toString()).put("name", name))
+        prefs.edit().putString("shares", o.toString()).apply()
+    }
+
+    fun removeShare(sid: String) {
+        val o = myShares
+        o.remove(sid)
+        prefs.edit().putString("shares", o.toString()).apply()
+    }
+
+    /** (sid, libellé) de mes fichiers partagés. */
+    fun myShareList(): List<Pair<String, String>> {
+        val o = myShares
+        return o.keys().asSequence().map { sid ->
+            val e = o.optJSONObject(sid) ?: JSONObject()
+            val size = sizeOf(Uri.parse(e.optString("uri")))
+            sid to "${e.optString("name")} — " + (if (size >= 0) human(size) else "introuvable")
+        }.toList()
+    }
+
+    private fun shareItems(): JSONArray {
+        val o = myShares
+        val out = JSONArray()
+        for (sid in o.keys()) {
+            val e = o.optJSONObject(sid) ?: continue
+            val size = sizeOf(Uri.parse(e.optString("uri")))
+            if (size >= 0) out.put(JSONObject().put("sid", sid).put("name", e.optString("name")).put("size", size))
+        }
+        return out
+    }
+
+    /** Liste des fichiers partagés de [who] ; [done] reçoit null si pas de réponse (hors ligne, version ancienne). */
+    fun requestShares(who: String, done: (JSONArray?) -> Unit) {
+        val c = client ?: return done(null)
+        val rid = newId()
+        shareWaits[rid] = done
+        Thread { runCatching { c.sharesGet(who, rid) } }.start()
+        main.postDelayed({ shareWaits.remove(rid)?.invoke(null) }, 10_000)
+    }
+
+    fun downloadShare(who: String, sid: String, name: String): Boolean {
+        val c = client ?: return false
+        if (who !in users) return false
+        val rid = newId()
+        dlReqs[rid] = who
+        Thread { runCatching { c.shareDl(who, sid, rid) } }.start()
+        addMsg(who, null, "⬇ demande de $name envoyée…")
+        refresh()
+        return true
+    }
+
+    private fun serveShare(m: JSONObject) {
+        val e = myShares.optJSONObject(m.optString("sid")) ?: return  // jamais un autre fichier que ceux partagés
+        val rid = m.optString("rid").takeIf { FID_RE.matches(it) } ?: return
+        val to = m.optString("from")
+        val size = sizeOf(Uri.parse(e.optString("uri")))
+        if (size < 0) return
+        val fid = newId()
+        jobs[fid] = JSONObject().put("to", to).put("uri", e.optString("uri")).put("name", e.optString("name")).put("size", size).put("rid", rid)
+        saveJobs()
+        transfers[fid] = Transfer("→ $to : ${e.optString("name")} (${human(size)}) — partagé", false).also { it.total = size }
+        startJob(fid)
+    }
 
     private fun handle(m: JSONObject) {
         when (m.optString("t")) {
@@ -224,12 +423,28 @@ object Hub {
                     notify(who.hashCode(), who, text, who)
                 }
             }
+            "shares_get" -> {
+                val c = client
+                val rid = m.optString("rid")
+                if (c != null && FID_RE.matches(rid)) { val items = shareItems(); val to = m.optString("from"); Thread { runCatching { c.shares(to, rid, items) } }.start() }
+            }
+            "shares" -> shareWaits.remove(m.optString("rid"))?.invoke(m.optJSONArray("list") ?: JSONArray())
+            "share_dl" -> serveShare(m)
             "chat_gone" -> addMsg(m.optString("who"), null, "${m.optString("who")} n'est plus connecté : message non remis")
             "seen" -> {
                 val ids = m.optJSONArray("ids")?.let { a -> (0 until a.length()).map { a.optString(it) }.toSet() } ?: emptySet()
                 chats[m.optString("from")]?.forEach { if (it.mine == true && it.mid in ids) it.seen = true }
+                saveChatsSoon()
             }
             "offer" -> if (!tryResume(m)) {
+                val rid = m.optString("rid")
+                if (FID_RE.matches(rid) && dlReqs[rid] == m.optString("from")) {
+                    // fichier partagé que j'ai demandé moi-même : pas de question, il va dans Téléchargements/BUAKELA NGAI
+                    dlReqs.remove(rid)
+                    addMsg(m.optString("from"), null, "⬇ ${safeName(m)} (${human(m.optLong("size"))}) — téléchargement vers Téléchargements/BUAKELA NGAI")
+                    answerOffer(m, true)
+                    return
+                }
                 offers[m.optString("id")] = m
                 val who = m.optString("from")
                 val what = "${safeName(m)} (${human(m.optLong("size"))})"
@@ -300,7 +515,7 @@ object Hub {
         oidOf[fid] = ""  // réservé pendant l'envoi de l'offre
         transfers[fid]?.let { it.state = "wait"; it.info = "en attente d'acceptation…" }
         Thread {
-            val id = runCatching { c.offer(o, fid) }.getOrNull()
+            val id = runCatching { c.offer(o, fid, job.optString("rid").takeIf { FID_RE.matches(it) }) }.getOrNull()
             main.post {
                 if (id == null) { oidOf.remove(fid); pause(fid, "connexion perdue") }
                 else { oidOf[fid] = id; jobOf[id] = fid; awaiting.add(id) }
@@ -414,6 +629,7 @@ object Hub {
 
     fun addMsg(who: String, mine: Boolean?, text: String) {
         chats.getOrPut(who) { mutableListOf() }.add(Msg(mine, text, now()))
+        saveChatsSoon()
     }
 
     fun sendChat(to: String, text: String): Boolean {
@@ -421,6 +637,7 @@ object Hub {
         val mid = newId()
         Thread { runCatching { c.chat(to, text, mid) } }.start()
         chats.getOrPut(to) { mutableListOf() }.add(Msg(true, text, now(), mid))
+        saveChatsSoon()
         refresh()
         return true
     }
@@ -511,7 +728,10 @@ object Hub {
         val f = friends
         val onlyFriends = view == "friends" && f.isNotEmpty()
         val q = query.trim().lowercase()
-        return users.filter { (!onlyFriends || it in f || (unread[it] ?: 0) > 0) && (q.isEmpty() || q in it.lowercase()) }
+        // amis et gens avec qui on a discuté restent dans la liste, même hors ligne (l'historique est gardé)
+        val talked = chats.filterValues { l -> l.any { it.mine != null } }.keys
+        val offline = (f + talked).filter { it !in users && it != myNick && it != nick }
+        return (users + offline).distinct().filter { (!onlyFriends || it in f || (unread[it] ?: 0) > 0) && (q.isEmpty() || q in it.lowercase()) }
     }
 
     fun saveNick(n: String) {

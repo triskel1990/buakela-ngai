@@ -32,7 +32,7 @@ internal const val KA_DEAD_MS = 80_000L       // rien reçu depuis : connexion m
 internal val ID_RE = Regex("^[0-9a-f]{32}$")
 // Seuls types acceptés du réseau : un faux serveur ne peut rien déclencher d'autre.
 private val NET_TYPES = setOf("welcome", "users", "chat", "chat_gone", "profile", "offer", "accept", "decline",
-    "cancel", "gone", "p2p", "relay", "ka", "seen")
+    "cancel", "gone", "p2p", "relay", "ka", "seen", "shares_get", "shares", "share_dl")
 fun newId(): String = UUID.randomUUID().toString().replace("-", "")
 
 /** Une ligne de contrôle, bornée : un message géant coupe la connexion au lieu de remplir la mémoire. */
@@ -171,16 +171,22 @@ class Client(val host: String, val port: Int, nick: String, private val dev: Str
     /** Accusé de lecture : « j'ai vu ces messages ». */
     fun seen(to: String, ids: List<String>) = send(JSONObject().put("t", "seen").put("to", to).put("ids", JSONArray(ids.take(200))))
 
+    /** Fichiers partagés sur le profil : demander la liste, la donner, demander un fichier. */
+    fun sharesGet(to: String, rid: String) = send(JSONObject().put("t", "shares_get").put("to", to).put("rid", rid))
+    fun shares(to: String, rid: String, list: JSONArray) = send(JSONObject().put("t", "shares").put("to", to).put("rid", rid).put("list", list))
+    fun shareDl(to: String, sid: String, rid: String) = send(JSONObject().put("t", "share_dl").put("to", to).put("sid", sid).put("rid", rid))
+
     fun setAvatar(b64: String) = send(JSONObject().put("t", "profile").put("avatar", b64))
 
     fun decline(id: String, to: String) = send(JSONObject().put("t", "decline").put("id", id).put("to", to))
 
     /** fid : identifiant secret et stable du fichier (le même à chaque renvoi) -> reprise sans redemander. */
-    fun offer(o: Outgoing, fid: String? = null): String {
+    fun offer(o: Outgoing, fid: String? = null, rid: String? = null): String {
         val id = UUID.randomUUID().toString().replace("-", "")
         pending[id] = o
         val m = JSONObject().put("t", "offer").put("id", id).put("to", o.to).put("name", o.name).put("size", o.size)
         if (fid != null) m.put("fid", fid)
+        if (rid != null) m.put("rid", rid)  // réponse à un téléchargement de fichier partagé : accepté tout seul
         send(m)
         return id
     }

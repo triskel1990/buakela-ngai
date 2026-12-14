@@ -46,6 +46,7 @@ private val PALETTE = intArrayOf(0xFF7B6CFF.toInt(), 0xFF5B8CFF.toInt(), 0xFF2FB
     0xFFD9534F.toInt(), 0xFF2F9BC9.toInt(), 0xFFC86BFA.toInt())
 private const val PICK_FILE = 1
 private const val PICK_PHOTO = 2
+private const val PICK_SHARE = 3
 
 /** Rond : photo, ou couleur + initiale (mêmes couleurs que la version PC). */
 class AvatarView(ctx: Context, private val sizeDp: Int) : View(ctx) {
@@ -262,6 +263,11 @@ class MainActivity : Activity() {
             for ((k, t) in transfers) list.addView(transferCard(k, t))
         }
         col.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        col.addView(LinearLayout(this).apply {
+            setPadding(px(12), px(6), px(12), 0)
+            addView(button("📁 Mes fichiers partagés", false) { showMyShares() }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(button("🗄 Archives", false) { showArchives() }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(px(8), 0, 0, 0) })
+        })
         col.addView(text("Créé par The King 3 · 2026", 11f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, px(8), 0, px(10)) },
             LinearLayout.LayoutParams(-1, -2))
         return col
@@ -288,9 +294,10 @@ class MainActivity : Activity() {
     private fun personRow(n: String): View = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(px(16), px(10), px(16), px(10))
-        addView(AvatarView(context, 46).apply { nick = n; photo = Hub.photos[n]; online = true })
+        val on = n in Hub.users
+        addView(AvatarView(context, 46).apply { nick = n; photo = Hub.photos[n]; online = on })
         val u = Hub.unread[n] ?: 0
-        addView(text("  $n", 16f, TEXT, u > 0), LinearLayout.LayoutParams(0, -2, 1f))
+        addView(text("  $n" + if (on) "" else "  (hors ligne)", 16f, if (on) TEXT else MUTED, u > 0), LinearLayout.LayoutParams(0, -2, 1f))
         if (u > 0) addView(text(if (u < 10) "$u" else "9+", 12f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER; background = rounded(BADGE, 12); minWidth = px(24); setPadding(px(7), px(2), px(7), px(2))
         })
@@ -355,8 +362,11 @@ class MainActivity : Activity() {
             setPadding(px(10), px(12), px(16), px(12))
             setBackgroundColor(PANEL)
             addView(text("‹", 30f, TEXT).apply { setPadding(px(6), 0, px(12), 0); setOnClickListener { onBackPressed() } })
-            addView(AvatarView(context, 40).apply { nick = n; photo = Hub.photos[n]; online = n in Hub.users })
-            addView(text("  $n" + if (n in Hub.users) "" else "  (hors ligne)", 17f, TEXT, true))
+            addView(AvatarView(context, 40).apply { nick = n; photo = Hub.photos[n]; online = n in Hub.users; setOnClickListener { showProfile(n) } })
+            addView(text("  $n" + if (n in Hub.users) "" else "  (hors ligne)", 17f, TEXT, true).apply { setOnClickListener { showProfile(n) } },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            addView(text("📁", 22f, ACCENT).apply { setPadding(px(10), 0, px(10), 0); setOnClickListener { showProfile(n) } })
+            addView(text("🗑", 22f, MUTED).apply { setPadding(px(10), 0, 0, 0); setOnClickListener { confirmArchive(n) } })
         })
         val msgs = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(10), px(10), px(10), px(10)) }
         val list = Hub.chats[n].orEmpty()
@@ -443,6 +453,85 @@ class MainActivity : Activity() {
         root.addView(ScrollView(this).apply { addView(col) })
     }
 
+    private fun info(title: String, msg: String) {
+        if (!isFinishing) AlertDialog.Builder(this).setTitle(title).setMessage(msg).setPositiveButton("OK", null).show()
+    }
+
+    /** Profil : ses fichiers partagés, un toucher = téléchargement (sans qu'il ait à accepter). */
+    private fun showProfile(n: String) {
+        if (n !in Hub.users) { info(n, "$n n'est pas en ligne : ses fichiers partagés sont sur son appareil, éteint ou déconnecté."); return }
+        val wait = AlertDialog.Builder(this).setTitle("Fichiers partagés de $n").setMessage("Recherche…").setNegativeButton("Fermer", null).show()
+        Hub.requestShares(n) { list ->
+            if (isFinishing) return@requestShares
+            wait.dismiss()
+            when {
+                list == null -> info(n, "Pas de réponse de $n (appareil sans cette fonction, ou version trop ancienne).")
+                list.length() == 0 -> info(n, "$n ne partage aucun fichier.")
+                else -> {
+                    val items = (0 until list.length()).map { list.getJSONObject(it) }
+                    AlertDialog.Builder(this).setTitle("Fichiers partagés de $n — toucher pour télécharger")
+                        .setItems(items.map { "${Hub.safeName(it)} — ${human(it.optLong("size"))}" }.toTypedArray()) { _, i -> download(n, items[i]) }
+                        .setNegativeButton("Fermer", null).show()
+                }
+            }
+        }
+    }
+
+    private fun download(n: String, it: JSONObject) {
+        val name = Hub.safeName(it)
+        val go = { if (!Hub.downloadShare(n, it.optString("sid"), name)) info(n, "$n n'est plus en ligne.") }
+        if (Hub.isDangerous(name)) AlertDialog.Builder(this).setTitle(name)
+            .setMessage("⚠ C'est une APPLICATION ou un PROGRAMME. Ne l'installez que si vous faites confiance à $n.\n\nTélécharger quand même ?")
+            .setPositiveButton("Télécharger") { _, _ -> go() }.setNegativeButton("Annuler", null).show()
+        else go()
+    }
+
+    private fun showMyShares() {
+        val items = Hub.myShareList()
+        val b = AlertDialog.Builder(this).setTitle("Mes fichiers partagés")
+        if (items.isEmpty()) b.setMessage("Aucun fichier partagé.\n\nToute personne connectée qui ouvre votre profil pourra télécharger les fichiers ajoutés ici, sans vous demander. " +
+            "Ils restent sur ce téléphone : téléphone éteint ou hors ligne = pas de téléchargement (il reprendra ensuite).")
+        else b.setItems(items.map { it.second }.toTypedArray()) { _, i ->
+            AlertDialog.Builder(this).setTitle(items[i].second)
+                .setPositiveButton("Retirer du partage") { _, _ -> Hub.removeShare(items[i].first); showMyShares() }
+                .setNegativeButton("Annuler", null).show()
+        }
+        b.setPositiveButton("Ajouter des fichiers") { _, _ ->
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK_SHARE)
+        }
+        b.setNegativeButton("Fermer", null).show()
+    }
+
+    private fun confirmArchive(n: String) {
+        if (Hub.chats[n].orEmpty().none { it.mine != null }) { info(n, "Cette discussion est vide."); return }
+        AlertDialog.Builder(this).setTitle("Retirer la discussion avec $n ?")
+            .setMessage("Elle disparaît de la liste, mais une copie est gardée dans « Archives » (en bas de l'écran principal), " +
+                "au cas où vous en auriez besoin plus tard (menaces, preuves). Vous pourrez l'y supprimer définitivement.")
+            .setPositiveButton("Retirer") { _, _ -> Hub.archiveChat(n); chatWith = null; Hub.visibleChat = null; render() }
+            .setNegativeButton("Annuler", null).show()
+    }
+
+    private fun showArchives() {
+        val list = Hub.archives()
+        if (list.isEmpty()) { info("Archives", "Aucune discussion archivée."); return }
+        AlertDialog.Builder(this).setTitle("Archives (sur ce téléphone seulement)")
+            .setItems(list.map { "${it[1]} — ${it[3]} messages — ${it[2]}" }.toTypedArray()) { _, i ->
+                val a = list[i]
+                AlertDialog.Builder(this).setTitle("${a[1]} (${a[2]})")
+                    .setItems(arrayOf("Lire", "Restaurer", "Supprimer définitivement")) { _, w ->
+                        when (w) {
+                            0 -> info(a[1], Hub.archiveText(a[0]))
+                            1 -> { Hub.restoreArchive(a[0]); render() }
+                            else -> AlertDialog.Builder(this).setTitle("Supprimer définitivement ?")
+                                .setMessage("La discussion avec ${a[1]} ne pourra plus être récupérée.")
+                                .setPositiveButton("Supprimer") { _, _ -> Hub.deleteArchive(a[0]) }
+                                .setNegativeButton("Annuler", null).show()
+                        }
+                    }.setNegativeButton("Fermer", null).show()
+            }.setNegativeButton("Fermer", null).show()
+    }
+
     private fun askOffer(m: JSONObject) {
         val id = m.optString("id")
         if (!Hub.offers.containsKey(id)) return
@@ -460,8 +549,15 @@ class MainActivity : Activity() {
     @Deprecated("API Activity")
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
-        val uri = data?.data ?: return
-        if (res != RESULT_OK) return
+        if (res != RESULT_OK || data == null) return
+        if (req == PICK_SHARE) {
+            val clip = data.clipData
+            if (clip != null) for (i in 0 until clip.itemCount) Hub.addShare(clip.getItemAt(i).uri)
+            else data.data?.let { Hub.addShare(it) }
+            showMyShares()
+            return
+        }
+        val uri = data.data ?: return
         when (req) {
             PICK_FILE -> chatWith?.let { Hub.sendFile(it, uri) }
             PICK_PHOTO -> { Hub.setMyPhoto(uri); showSetup() }
