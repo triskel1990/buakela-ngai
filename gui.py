@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -30,6 +31,9 @@ UPDATE_EVERY_MS = 6 * 3600 * 1000
 DIRECTORY_WATCH_MS = 60000  # chaque appareil vérifie l'annuaire : si le serveur change, on le suit
 SERVER_WATCH_MS = 30000  # PC serveur : relance le serveur s'il s'est arrêté
 UPDATE_WAIT_MS = 30000  # une mise à jour attend la fin des transferts en cours
+SHARES_TIMEOUT_MS = 10000  # pas de réponse à « ses fichiers partagés » : hors ligne ou version trop ancienne
+SAVE_CHATS_MS = 1500  # discussions enregistrées sur le disque peu après chaque message
+DOWNLOADS = Path.home() / "Downloads" / "BUAKELA NGAI"  # fichiers partagés téléchargés
 # Sous Linux : police standard qui contient ★ ☆ ⟳ ✓ ✕ (sinon Tk va chercher une police emoji et plante)
 FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 PALETTE = ["#7B6CFF", "#5B8CFF", "#2FBF71", "#E0A030", "#D9534F", "#2F9BC9", "#C86BFA"]
@@ -295,7 +299,14 @@ class App:
         self.rates = {}                        # ligne -> (heure, octets, texte vitesse)
         self.resume = {}    # (expéditeur, nom, taille) -> chemin d'enregistrement
         self.resume_at = {}  # même clé -> heure de l'acceptation (reprise sans question limitée dans le temps)
-        self.chats = {}     # pseudo -> [(moi?, texte, heure)]
+        saved = store.load(store.CHATS)
+        self.chats = {n: [list(x) for x in v if isinstance(x, list) and len(x) >= 3]  # gardées d'une fois sur l'autre
+                      for n, v in saved.items() if isinstance(v, list)}
+        self.chats_dirty = False
+        self.archive = store.load(store.ARCHIVE)  # discussions retirées de la liste, gardées (menaces, preuves)
+        self.my_shares = store.load(store.SHARES)  # sid -> {path, name}
+        self.share_wins = {}  # id de la demande -> fenêtre « fichiers partagés » qui attend la liste
+        self.dl_reqs = {}     # id de la demande -> pseudo du propriétaire (son envoi sera accepté tout seul)
         self.unread = {}    # pseudo -> nombre de messages non lus
         self.unseen = {}    # pseudo -> ids de ses messages pas encore vus (accusé de lecture à envoyer)
         self.names = []     # personnes connectées, dans l'ordre de la liste
@@ -383,7 +394,9 @@ class App:
             b.pack(side="left", fill="x", expand=True, padx=(0, 4) if key == "friends" else 0)
             b.bind("<Button-1>", lambda _, k=key: self.set_view(k))
             self.view_btns[key] = b
-        ttk.Button(side, text="⚙  Profil et paramètres", command=self.settings).pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Button(side, text="⚙  Profil et paramètres", command=self.settings).pack(side="bottom", fill="x", pady=(4, 0))
+        ttk.Button(side, text="🗄  Archives", command=self.show_archives).pack(side="bottom", fill="x", pady=(4, 0))
+        ttk.Button(side, text="📁  Mes fichiers partagés", command=self.manage_shares).pack(side="bottom", fill="x", pady=(8, 0))
         self.people = ScrollList(side, "panel")
         self.people.pack(fill="both", expand=True)
 
@@ -408,6 +421,11 @@ class App:
         self.chat_title = label(top, "Discussion", size=12, bold=True)
         self.chat_cv.pack(side="left", padx=(0, 10))
         self.chat_title.pack(side="left")
+        self.chat_btns = tk.Frame(top, bg=C["bg"])
+        ttk.Button(self.chat_btns, text="🗑", width=3, command=self.archive_chat).pack(side="right")
+        ttk.Button(self.chat_btns, text="📁 Ses fichiers partagés", command=self.open_profile).pack(side="right", padx=(0, 6))
+        for w in (self.chat_cv, self.chat_title):  # clic sur la photo ou le nom : son profil
+            w.bind("<Button-1>", lambda _: self.current and self.open_profile())
         self.chat = ChatView(mid)
         self.chat.pack(fill="both", expand=True)
         bar = tk.Frame(mid, bg=C["bg"], pady=8)
@@ -553,10 +571,19 @@ class App:
         elif t == "seen":
             ids = set(m.get("ids", []))
             for msg in self.chats.get(m["from"], []):
-                if msg[0] is True and msg[3] in ids:
+                if msg[0] is True and len(msg) > 4 and msg[3] in ids:
                     msg[4] = "seen"
+            self.save_chats_soon()
             if m["from"] == self.current:
                 self.show_chat()
+        elif t == "shares_get":
+            self.answer_shares(m)
+        elif t == "shares":
+            w = self.share_wins.pop(m.get("rid"), None)
+            if w:
+                w(m.get("list", []))
+        elif t == "share_dl":
+            self.serve_share(m)
         elif t == "chat_gone":
             self.add_msg(m["who"], None, f"{m['who']} n'est plus connecté : message non remis")
         elif t == "offer":
@@ -616,7 +643,9 @@ class App:
         f = self.friends()
         only_friends = self.cfg.get("view", "friends") == "friends" and bool(f)
         q = self.search.get().strip().lower()
-        offline = [n for n in f if n not in self.names]  # les amis restent dans la liste, même hors ligne
+        talked = [k for k, v in self.chats.items() if any(x[0] is not None for x in v)]
+        # amis et gens avec qui on a discuté restent dans la liste, même hors ligne (l'historique est gardé)
+        offline = [n for n in dict.fromkeys(f + talked) if n not in self.names and n != self.my_nick]
         return [n for n in self.names + offline
                 if (not only_friends or n in f or self.unread.get(n) or n == self.current)
                 and (not q or q in n.lower())]
@@ -708,6 +737,10 @@ class App:
     def show_chat(self, redraw=True):
         n = self.current
         draw_avatar(self.chat_cv, n or "", self.photos.get(n), 40, bg="bg") if n else self.chat_cv.delete("all")
+        if n:
+            self.chat_btns.pack(side="right")
+        else:
+            self.chat_btns.pack_forget()
         if not n:
             self.chat_title.config(text="Discussion")
             self.chat.show([], "Choisissez une personne à gauche pour discuter ou lui envoyer un fichier.")
@@ -717,7 +750,8 @@ class App:
             self.chat.show(self.chats.setdefault(n, []), f"Écrivez votre premier message à {n}.")
 
     def add_msg(self, who, mine, text, mid=None):
-        self.chats.setdefault(who, []).append([mine, text, time.strftime("%H:%M"), mid, "sent" if mine else ""])
+        self.chats.setdefault(who, []).append([mine, text, time.strftime("%d/%m %H:%M"), mid, "sent" if mine else ""])
+        self.save_chats_soon()
         if who == self.current:
             self.show_chat()
         elif mine is False:
@@ -809,6 +843,7 @@ class App:
     def quit_app(self):
         if self.active and not messagebox.askyesno(APP, "Des transferts sont en cours. Quitter quand même ?"):
             return
+        self.save_chats()
         if self.tray:
             self.tray.stop()
         if self.client:
@@ -931,7 +966,7 @@ class App:
             self.pause_row(fid, f"{job['to']} n'est pas en ligne")
             return
         try:
-            oid = self.client.offer(job["to"], job["path"], fid)
+            oid = self.client.offer(job["to"], job["path"], fid, job.get("rid"), job.get("name"))
         except OSError:
             self.pause_row(fid, "connexion perdue")
             return
@@ -991,6 +1026,20 @@ class App:
             except OSError as e:
                 self.set_row(m["id"], None, f"échec : {e}", "err")
             return
+        rid = m.get("rid") if isinstance(m.get("rid"), str) and ID_RE.fullmatch(m["rid"]) else None
+        if rid and self.dl_reqs.get(rid) == m["from"]:
+            # fichier partagé que j'ai demandé moi-même : pas de question, il va dans Téléchargements/BUAKELA NGAI
+            self.dl_reqs.pop(rid, None)
+            try:
+                DOWNLOADS.mkdir(parents=True, exist_ok=True)
+                save = self.free_name(DOWNLOADS / name)
+            except OSError as e:
+                self.client.decline(m["id"], m["from"])
+                messagebox.showerror(APP, f"Téléchargement impossible : {e}")
+                return
+            self.add_msg(m["from"], None, f"⬇ {name} ({human(size)}) — téléchargement vers {DOWNLOADS}")
+            self.accept_into(m, name, size, fid, save)
+            return
         key = (m["from"], name, size)
         recent = time.monotonic() - self.resume_at.get(key, -1e9) < RESUME_WINDOW
         if key in self.resume and recent and os.path.exists(self.resume[key] + ".part"):
@@ -1025,18 +1074,242 @@ class App:
             if self.client:
                 self.client.decline(m["id"], m["from"])
             return
+        self.resume[key] = save
+        self.resume_at[key] = time.monotonic()
+        self.accept_into(m, name, size, fid, save)
+
+    def accept_into(self, m, name, size, fid, save):
         rkey = "r:" + fid if fid else m["id"]
         self.recv_key[m["id"]] = rkey
         self.add_row(rkey, f"← {m['from']} : {name} ({human(size)})")
-        self.resume[key] = save
-        self.resume_at[key] = time.monotonic()
         if fid:
             self.inbox[fid] = {"from": m["from"], "path": save, "name": name, "size": size}
             store.save(store.INBOX, self.inbox)
         try:
             self.client.accept(dict(m, name=name, size=size), save)
         except OSError as e:
-            self.set_row(m["id"], None, f"échec : {e}", "err")
+            self.set_row(rkey, None, f"échec : {e}", "err")
+
+    @staticmethod
+    def free_name(path):
+        """Jamais d'écrasement : « film (2).iso » si « film.iso » existe déjà (ou est en cours)."""
+        path, n = Path(path), 2
+        out = path
+        while out.exists() or Path(str(out) + ".part").exists():
+            out = path.with_name(f"{path.stem} ({n}){path.suffix}")
+            n += 1
+        return str(out)
+
+    # -- discussions gardées sur le disque, retirées vers les archives (jamais perdues sans le vouloir)
+    def save_chats_soon(self):
+        if not self.chats_dirty:
+            self.chats_dirty = True
+            self.root.after(SAVE_CHATS_MS, self.save_chats)
+
+    def save_chats(self):
+        self.chats_dirty = False
+        store.save(store.CHATS, self.chats)
+
+    def archive_chat(self):
+        who = self.current
+        msgs = [m for m in self.chats.get(who, []) if m[0] is not None] if who else []
+        if not msgs:
+            messagebox.showinfo(APP, "Cette discussion est vide.")
+            return
+        if not messagebox.askyesno(APP, f"Retirer la discussion avec {who} ?\n\nElle disparaît de la liste, mais une copie "
+                                        "est gardée dans « Archives » (en bas à gauche), au cas où vous en auriez besoin "
+                                        "plus tard (menaces, preuves). Vous pourrez l'y supprimer définitivement."):
+            return
+        self.archive[uuid.uuid4().hex] = {"who": who, "at": time.strftime("%d/%m/%Y %H:%M"), "msgs": self.chats.pop(who)}
+        store.save(store.ARCHIVE, self.archive)
+        self.save_chats()
+        self.unread.pop(who, None)
+        self.show_chat()
+
+    def show_archives(self):
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP} — archives")
+        win.configure(bg=C["bg"], padx=16, pady=14)
+        win.geometry("520x460")
+        label(win, "Discussions archivées", size=12, bold=True).pack(anchor="w")
+        label(win, "Gardées sur ce PC seulement. Ici, « Supprimer » efface pour de bon.", fg="muted", size=8).pack(anchor="w", pady=(0, 8))
+        lst = ScrollList(win, "bg")
+        lst.pack(fill="both", expand=True)
+
+        def fill():
+            for w in lst.inner.winfo_children():
+                w.destroy()
+            if not self.archive:
+                label(lst.inner, "Aucune discussion archivée.", fg="muted").pack(anchor="w")
+            for aid, a in sorted(self.archive.items(), key=lambda kv: kv[1].get("at", ""), reverse=True):
+                row = tk.Frame(lst.inner, bg=C["card"], padx=10, pady=8)
+                row.pack(fill="x", pady=(0, 6))
+                label(row, f"{a.get('who', '?')} — {len(a.get('msgs', []))} messages, archivée le {a.get('at', '?')}",
+                      bg="card", size=9).pack(side="left")
+                ttk.Button(row, text="Supprimer", command=lambda i=aid: delete(i)).pack(side="right")
+                ttk.Button(row, text="Restaurer", command=lambda i=aid: restore(i)).pack(side="right", padx=4)
+                ttk.Button(row, text="Lire", command=lambda i=aid: read(i)).pack(side="right")
+
+        def read(aid):
+            a = self.archive[aid]
+            r = tk.Toplevel(win)
+            r.title(f"{APP} — {a.get('who')} ({a.get('at')})")
+            r.geometry("560x520")
+            v = ChatView(r)
+            v.pack(fill="both", expand=True)
+            r.after(50, lambda: v.show(a.get("msgs", []), ""))
+
+        def restore(aid):
+            a = self.archive.pop(aid)
+            self.chats[a["who"]] = a.get("msgs", []) + self.chats.get(a["who"], [])
+            store.save(store.ARCHIVE, self.archive)
+            self.save_chats()
+            self.show_chat()
+            fill()
+
+        def delete(aid):
+            a = self.archive[aid]
+            if messagebox.askyesno(APP, f"Supprimer définitivement la discussion avec {a.get('who')} ?\n\n"
+                                        "Elle ne pourra plus être récupérée.", icon="warning", parent=win):
+                self.archive.pop(aid, None)
+                store.save(store.ARCHIVE, self.archive)
+                fill()
+        fill()
+
+    # -- fichiers partagés sur le profil : qui connaît mon pseudo les télécharge, tant que ce PC est allumé
+    def share_items(self):
+        out = []
+        for sid, e in list(self.my_shares.items()):
+            try:
+                out.append({"sid": sid, "name": e["name"], "size": os.path.getsize(e["path"])})
+            except (OSError, KeyError, TypeError):
+                continue  # fichier déplacé ou supprimé : plus proposé
+        return out
+
+    def answer_shares(self, m):
+        if self.client:
+            try:
+                self.client.shares(m["from"], m["rid"], self.share_items())
+            except OSError:
+                pass
+
+    def serve_share(self, m):
+        """Quelqu'un télécharge un de mes fichiers partagés : envoi normal (pause, reprise…), sans question."""
+        e = self.my_shares.get(m.get("sid"))
+        if not e or not os.path.isfile(e.get("path", "")):
+            return  # jamais un autre fichier que ceux partagés
+        fid, size = uuid.uuid4().hex, os.path.getsize(e["path"])
+        self.jobs[fid] = {"to": m["from"], "path": e["path"], "name": e["name"], "size": size, "rid": m["rid"]}
+        store.save(store.OUTBOX, self.jobs)
+        self.add_row(fid, f"→ {m['from']} : {e['name']} ({human(size)}) — partagé", cancel=True)
+        self.start_job(fid)
+
+    def manage_shares(self):
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP} — mes fichiers partagés")
+        win.configure(bg=C["bg"], padx=16, pady=14)
+        win.geometry("520x460")
+        label(win, "Mes fichiers partagés", size=12, bold=True).pack(anchor="w")
+        label(win, "Toute personne connectée qui ouvre votre profil peut les télécharger, sans vous demander. "
+                   "Ils restent sur ce PC : PC éteint = pas de téléchargement (il reprendra au rallumage).",
+              fg="muted", size=8, wraplength=480, justify="left").pack(anchor="w", pady=(0, 8))
+        lst = ScrollList(win, "bg")
+        lst.pack(fill="both", expand=True)
+
+        def fill():
+            for w in lst.inner.winfo_children():
+                w.destroy()
+            items = {i["sid"]: i for i in self.share_items()}
+            if not self.my_shares:
+                label(lst.inner, "Aucun fichier partagé.", fg="muted").pack(anchor="w")
+            for sid, e in list(self.my_shares.items()):
+                row = tk.Frame(lst.inner, bg=C["card"], padx=10, pady=8)
+                row.pack(fill="x", pady=(0, 6))
+                info = human(items[sid]["size"]) if sid in items else "introuvable (déplacé ou supprimé)"
+                label(row, f"{e.get('name')} — {info}", bg="card", size=9, wraplength=330, justify="left").pack(side="left")
+                ttk.Button(row, text="Retirer", command=lambda i=sid: remove(i)).pack(side="right")
+
+        def add():
+            for path in filedialog.askopenfilenames(parent=win, title="Fichiers à partager"):
+                if path not in [e.get("path") for e in self.my_shares.values()] and len(self.my_shares) < 200:
+                    self.my_shares[uuid.uuid4().hex] = {"path": path, "name": os.path.basename(path)}
+            store.save(store.SHARES, self.my_shares)
+            fill()
+
+        def remove(sid):
+            self.my_shares.pop(sid, None)
+            store.save(store.SHARES, self.my_shares)
+            fill()
+        ttk.Button(win, text="➕  Ajouter des fichiers…", style="Accent.TButton", command=add).pack(fill="x", pady=(8, 0))
+        fill()
+
+    def open_profile(self, who=None):
+        """Profil d'une personne : ses fichiers partagés, un clic = téléchargement."""
+        who = who or self.current
+        if not who:
+            messagebox.showinfo(APP, "Choisissez d'abord une personne.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP} — profil de {who}")
+        win.configure(bg=C["bg"], padx=16, pady=14)
+        win.geometry("520x460")
+        head = tk.Frame(win, bg=C["bg"])
+        head.pack(fill="x", pady=(0, 8))
+        cv = tk.Canvas(head, width=56, height=56, bg=C["bg"], highlightthickness=0)
+        cv.pack(side="left")
+        draw_avatar(cv, who, photo_from_b64(self.avatar_b64[who], 56) if who in self.avatar_b64 else None, 56,
+                    online=who in self.names, bg="bg")
+        win._img = cv  # garde la photo en vie
+        label(head, who, size=13, bold=True).pack(side="left", padx=10)
+        state = label(win, "Recherche de ses fichiers partagés…", fg="muted", size=9)
+        state.pack(anchor="w")
+        lst = ScrollList(win, "bg")
+        lst.pack(fill="both", expand=True, pady=(6, 0))
+        if who not in self.names or not self.client:
+            state.config(text=f"{who} n'est pas en ligne : ses fichiers partagés sont sur son appareil, éteint ou déconnecté.")
+            return
+        try:
+            rid = self.client.shares_get(who)
+        except OSError as e:
+            state.config(text=f"Connexion perdue : {e}")
+            return
+
+        def got(items):
+            if not win.winfo_exists():
+                return
+            for w in lst.inner.winfo_children():
+                w.destroy()
+            state.config(text=f"{len(items)} fichier(s) partagé(s). Un clic sur « Télécharger » suffit." if items
+                         else f"{who} ne partage aucun fichier.")
+            for it in items:
+                row = tk.Frame(lst.inner, bg=C["card"], padx=10, pady=8)
+                row.pack(fill="x", pady=(0, 6))
+                label(row, f"{safe_file_name(it['name'])} — {human(it['size'])}", bg="card", size=9,
+                      wraplength=330, justify="left").pack(side="left")
+                ttk.Button(row, text="⬇ Télécharger", command=lambda i=it: self.download_share(who, i, win)).pack(side="right")
+
+        def too_late():
+            if self.share_wins.pop(rid, None) and win.winfo_exists():
+                state.config(text=f"Pas de réponse de {who} (appareil sans cette fonction, ou version trop ancienne).")
+        self.share_wins[rid] = got
+        self.root.after(SHARES_TIMEOUT_MS, too_late)
+
+    def download_share(self, who, item, parent):
+        name = safe_file_name(item["name"])
+        if is_dangerous(name) and not messagebox.askyesno(
+                APP, f"{name} est un PROGRAMME. Ne l'ouvrez que si vous connaissez et faites confiance à {who} :"
+                     " un programme peut prendre le contrôle de l'ordinateur.\n\nTélécharger quand même ?",
+                icon="warning", parent=parent):
+            return
+        if not self.client or who not in self.names:
+            messagebox.showinfo(APP, f"{who} n'est plus en ligne.", parent=parent)
+            return
+        try:
+            self.dl_reqs[self.client.share_dl(who, item["sid"])] = who
+        except OSError as e:
+            messagebox.showerror(APP, f"Demande non envoyée : {e}", parent=parent)
+            return
+        self.add_msg(who, None, f"⬇ demande de {name} envoyée…")
 
     # -- mise à jour automatique
     def check_update(self):

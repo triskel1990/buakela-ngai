@@ -29,6 +29,16 @@ Choisis un pseudo. Sur PC, laisse l'adresse sur « auto ». Un seul PC du groupe
 
 Sur Android, les fichiers passent toujours par le serveur (pas encore de mode direct) : c'est plus lent qu'entre deux PC. Les fichiers reçus vont dans **Téléchargements/BUAKELA NGAI**.
 
+## Nouveautés 1.8
+- **Fichiers partagés sur le profil** : « 📁 Mes fichiers partagés » (en bas à gauche) pour choisir des fichiers. Toute personne connectée qui ouvre votre profil (clic sur votre nom, ou « 📁 Ses fichiers partagés ») les voit et les télécharge d'un clic, sans que vous ayez à accepter. Les fichiers restent sur votre PC : PC éteint = pas de téléchargement ; il reprend tout seul au rallumage. Les fichiers téléchargés vont dans **Téléchargements/BUAKELA NGAI**.
+- **Discussions gardées** : elles restent après la fermeture de l'app, avec la date.
+- **🗑 Retirer une discussion** : elle disparaît de la liste mais une copie est gardée dans **🗄 Archives** (preuve en cas de menace). Dans Archives : lire, restaurer, ou supprimer définitivement.
+- Sur Android, ces trois fonctions ne sont pas encore là.
+
+## Nouveautés 1.7
+- **Windows : vrai installateur** (`BUAKELA-NGAI-Setup.exe`), l'app n'est plus prise pour un virus.
+- Reprise des transferts quand l'autre revient, une seule ligne par fichier, profils et amis gardés hors ligne.
+
 ## Nouveautés 1.4
 - **Recherche** par surnom et bascule **★ Amis / Tout le monde** (☆ pour ajouter un ami ; sans amis, on voit tout le monde).
 - **⟳ Actualiser** la liste, **🗑 Vider** les transferts terminés, accusé de lecture **✓✓ Vu**.

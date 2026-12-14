@@ -42,7 +42,8 @@ ID_RE = re.compile(r"[0-9a-f]{32}")
 # Types qu'un client accepte depuis le réseau. Les ordres locaux (update, retarget, quit…) n'en font pas partie :
 # un faux serveur ne peut donc pas déclencher de mise à jour ni rien lancer sur la machine.
 NET_TYPES = {"welcome", "users", "chat", "chat_gone", "profile", "offer", "accept", "decline", "cancel", "gone",
-             "p2p", "relay", "ka", "seen"}
+             "p2p", "relay", "ka", "seen", "shares_get", "shares", "share_dl"}
+SHARES_MAX = 200  # fichiers partagés annoncés au plus (la liste tient dans un message de contrôle)
 CONFIG = Path.home() / ".buakela_ngai.json"
 # Annuaire : le serveur y publie son adresse du moment, les clients la lisent ("auto").
 DIRECTORY = "https://ntfy.sh/buakela-ngai-3112fcbcaf9aa8e4"
@@ -330,6 +331,26 @@ class Relay:
                 if not self._send_to(to, out):
                     self._send_to(nick, {"t": "chat_gone", "who": to})
             return
+        if t in ("shares_get", "shares", "share_dl"):  # fichiers partagés sur le profil (demande, liste, téléchargement)
+            rid = msg.get("rid")
+            if not isinstance(to, str) or not isinstance(rid, str) or not ID_RE.fullmatch(rid):
+                return
+            out = {"t": t, "from": nick, "rid": rid}
+            if t == "shares":
+                items = msg.get("list")
+                if not isinstance(items, list):
+                    return
+                out["list"] = [{"sid": i["sid"], "name": safe_file_name(i.get("name", "")), "size": i["size"]}
+                               for i in items[:SHARES_MAX] if isinstance(i, dict) and isinstance(i.get("sid"), str)
+                               and ID_RE.fullmatch(i["sid"]) and isinstance(i.get("size"), int) and i["size"] >= 0]
+            elif t == "share_dl":
+                sid = msg.get("sid")
+                if not isinstance(sid, str) or not ID_RE.fullmatch(sid):
+                    return
+                out["sid"] = sid
+            if not self._send_to(to, out) and t != "shares":
+                self._send_to(nick, {"t": "chat_gone", "who": to})
+            return
         if t == "seen":  # accusé de lecture : « nick a vu ces messages »
             ids = msg.get("ids")
             if isinstance(to, str) and isinstance(ids, list):
@@ -499,14 +520,17 @@ class Client:
         except OSError:
             pass
 
-    def offer(self, to, path, fid=None):
+    def offer(self, to, path, fid=None, rid=None, name=None):
         """fid : identifiant secret et stable du fichier, le même à chaque renvoi -> le destinataire reprend
-        sans redemander (personne d'autre ne le connaît, donc personne ne peut détourner la reprise)."""
+        sans redemander (personne d'autre ne le connaît, donc personne ne peut détourner la reprise).
+        rid : réponse à une demande de téléchargement d'un fichier partagé (le destinataire l'accepte tout seul)."""
         oid = uuid.uuid4().hex
         self.pending[oid] = path
-        msg = {"t": "offer", "id": oid, "to": to, "name": os.path.basename(path), "size": os.path.getsize(path)}
+        msg = {"t": "offer", "id": oid, "to": to, "name": name or os.path.basename(path), "size": os.path.getsize(path)}
         if fid:
             msg["fid"] = fid
+        if rid:
+            msg["rid"] = rid
         send_json(self.sock, msg, self.wlock)
         return oid
 
@@ -518,6 +542,20 @@ class Client:
         mid = uuid.uuid4().hex
         self._send({"t": "chat", "to": to, "text": text[:CHAT_MAX], "mid": mid})
         return mid
+
+    def shares_get(self, to):
+        """Demande la liste des fichiers partagés de quelqu'un ; renvoie l'identifiant de la demande."""
+        rid = uuid.uuid4().hex
+        self._send({"t": "shares_get", "to": to, "rid": rid})
+        return rid
+
+    def shares(self, to, rid, items):
+        self._send({"t": "shares", "to": to, "rid": rid, "list": items[:SHARES_MAX]})
+
+    def share_dl(self, to, sid):
+        rid = uuid.uuid4().hex
+        self._send({"t": "share_dl", "to": to, "sid": sid, "rid": rid})
+        return rid
 
     def seen(self, to, ids):
         self._send({"t": "seen", "to": to, "ids": list(ids)[:200]})

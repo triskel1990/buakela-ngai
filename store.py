@@ -7,6 +7,9 @@ from pathlib import Path
 OUTBOX = Path.home() / ".buakela_ngai_outbox.json"  # fid -> {to, path, name, size}
 INBOX = Path.home() / ".buakela_ngai_inbox.json"    # fid -> {from, path, name, size}
 AVATARS = Path.home() / ".buakela_ngai_avatars.json"  # pseudo -> photo de profil (PNG base64), gardée hors ligne
+CHATS = Path.home() / ".buakela_ngai_chats.json"      # pseudo -> messages de la discussion
+ARCHIVE = Path.home() / ".buakela_ngai_archive.json"  # id -> {who, at, msgs} : discussions retirées, gardées comme preuve
+SHARES = Path.home() / ".buakela_ngai_shares.json"    # sid -> {path, name} : fichiers partagés sur mon profil
 
 
 def load(path):

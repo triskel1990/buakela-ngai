@@ -221,6 +221,29 @@ class Relay(port: Int = 0) {
                 if (!sendTo(to, o)) sendTo(nick, JSONObject().put("t", "chat_gone").put("who", to))
                 return
             }
+            "shares_get", "shares", "share_dl" -> {  // fichiers partagés sur le profil (PC) : simple relais
+                val rid = msg.opt("rid") as? String ?: return
+                if (to == null || !ID_RE.matches(rid)) return
+                val o = JSONObject().put("t", t).put("from", nick).put("rid", rid)
+                if (t == "shares") {
+                    val items = msg.optJSONArray("list") ?: return
+                    val ok = JSONArray()
+                    for (i in 0 until minOf(items.length(), 200)) {
+                        val it = items.optJSONObject(i) ?: continue
+                        val sid = it.opt("sid") as? String ?: continue
+                        val size = it.opt("size")
+                        if (!ID_RE.matches(sid) || (size !is Int && size !is Long) || (size as Number).toLong() < 0) continue
+                        ok.put(JSONObject().put("sid", sid).put("name", safeFileName(it.optString("name"))).put("size", size))
+                    }
+                    o.put("list", ok)
+                } else if (t == "share_dl") {
+                    val sid = msg.opt("sid") as? String ?: return
+                    if (!ID_RE.matches(sid)) return
+                    o.put("sid", sid)
+                }
+                if (!sendTo(to, o) && t != "shares") sendTo(nick, JSONObject().put("t", "chat_gone").put("who", to))
+                return
+            }
             "seen" -> {
                 val ids = msg.optJSONArray("ids") ?: return
                 if (to == null) return
