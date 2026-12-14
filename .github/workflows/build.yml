@@ -6,6 +6,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag d'une Release (même brouillon) où déposer Windows et Linux, ex. v1.7.0 ; vide = rien"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -90,10 +95,11 @@ jobs:
           name: linux-binary
           path: dist/BUAKELA-NGAI-linux
       - name: Ajouter à la Release
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/BUAKELA-NGAI-linux --clobber
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$TAG" dist/BUAKELA-NGAI-linux --clobber
 
   # Windows : programme en dossier (--onedir) + installateur Inno Setup, construits ici et non plus à la main.
   # L'ancien exe unique (--onefile) se décompressait dans Temp à chaque lancement : Kaspersky le prenait pour un virus.
@@ -135,11 +141,12 @@ jobs:
           name: windows-installer
           path: dist/BUAKELA-NGAI-Setup.exe
       - name: Ajouter à la Release
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         shell: bash
         run: |
           # BUAKELA-NGAI.exe = le même installateur : les anciennes versions (exe unique) le téléchargent et le lancent
           cp dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe
-          gh release upload "${{ github.event.release.tag_name }}" dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe --clobber
+          gh release upload "$TAG" dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe --clobber
