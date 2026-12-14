@@ -29,7 +29,7 @@ Choisis un pseudo. Sur PC, laisse l'adresse sur « auto ». Un seul PC du groupe
 
 Sur Android, les fichiers passent toujours par le serveur (pas encore de mode direct) : c'est plus lent qu'entre deux PC. Les fichiers reçus vont dans **Téléchargements/BUAKELA NGAI**.
 
-## Nouveautés 1.8
+## Nouveautés 1.7.1
 - **Fichiers partagés sur le profil** : « 📁 Mes fichiers partagés » (en bas à gauche) pour choisir des fichiers. Toute personne connectée qui ouvre votre profil (clic sur votre nom, ou « 📁 Ses fichiers partagés ») les voit et les télécharge d'un clic, sans que vous ayez à accepter. Les fichiers restent sur votre PC : PC éteint = pas de téléchargement ; il reprend tout seul au rallumage. Les fichiers téléchargés vont dans **Téléchargements/BUAKELA NGAI**.
 - **Discussions gardées** : elles restent après la fermeture de l'app, avec la date.
 - **🗑 Retirer une discussion** : elle disparaît de la liste mais une copie est gardée dans **🗄 Archives** (preuve en cas de menace). Dans Archives : lire, restaurer, ou supprimer définitivement.
@@ -51,9 +51,9 @@ Sur Android, les fichiers passent toujours par le serveur (pas encore de mode di
 - Android : l'app affiche « Nouvelle version » ; un toucher télécharge l'APK, puis Android demande de confirmer l'installation.
 
 ## Publier une mise à jour
-1. Augmente `VERSION` dans `update.py` (par exemple `1.7.0` → `1.8.0`). Android prend le même numéro.
+1. Augmente `VERSION` dans `update.py` (par exemple `1.7.1` → `1.7.2`). Android prend le même numéro.
 2. Construis l'APK signé (clé hors du dépôt, dans `~/.buakela_keys`) : dans `android/`, `ANDROID_KEYSTORE_PATH=… ANDROID_KEYSTORE_PASSWORD=… ./gradlew assembleRelease`.
-3. Sur GitHub, crée une *Release* avec le tag `v1.8.0` et joins `BUAKELA-NGAI.apk` (nom exact).
+3. Sur GitHub, crée une *Release* avec le tag `v1.7.2` et joins `BUAKELA-NGAI.apk` (nom exact).
 4. GitHub construit et ajoute tout seul :
    - `BUAKELA-NGAI-Setup.exe` : l'installateur Windows (programme en dossier + Inno Setup, `installer/buakela.iss`) ;
    - `BUAKELA-NGAI.exe` : une copie du même installateur, pour les anciennes versions (≤ 1.6) qui cherchent ce nom ;
