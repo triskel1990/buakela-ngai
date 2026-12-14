@@ -21,7 +21,7 @@ Envoi de fichiers (toutes tailles) et messagerie entre **Windows, Linux et Andro
 
 ## Installation
 Dans la dernière *Release* :
-- **Windows** : `BUAKELA-NGAI.exe`, puis double-clic.
+- **Windows** : `BUAKELA-NGAI-Setup.exe`, puis double-clic et « Installer » (pas besoin d'être administrateur). L'app s'installe dans le dossier de l'utilisateur, avec un raccourci dans le menu Démarrer, et se désinstalle depuis « Applications » de Windows.
 - **Linux** : `BUAKELA-NGAI-linux`, puis `chmod +x BUAKELA-NGAI-linux && ./BUAKELA-NGAI-linux` (paquet `tk` requis sur certaines distributions).
 - **Android** : `BUAKELA-NGAI.apk`, à ouvrir sur le téléphone (autoriser l'installation depuis le navigateur). Android 10 ou plus récent.
 
@@ -41,13 +41,15 @@ Sur Android, les fichiers passent toujours par le serveur (pas encore de mode di
 - Android : l'app affiche « Nouvelle version » ; un toucher télécharge l'APK, puis Android demande de confirmer l'installation.
 
 ## Publier une mise à jour
-1. Augmente `VERSION` dans `update.py` (par exemple `1.3.0` → `1.4.0`). Android prend le même numéro.
-2. Construis l'exe :
-   ```
-   python -m PyInstaller --noconfirm --onefile --windowed --name "BUAKELA NGAI" --icon assets/logo.ico --add-data "assets;assets" --hidden-import pystray._win32 --collect-binaries aioquic --collect-binaries pylsqpack --add-binary "C:/Python315/abi3t-compat/python3t.dll;." transfert.py
-   ```
-3. Construis l'APK signé (clé hors du dépôt, dans `~/.buakela_keys`) : dans `android/`, `ANDROID_KEYSTORE_PATH=… ANDROID_KEYSTORE_PASSWORD=… ./gradlew assembleRelease`.
-4. Sur GitHub, crée une *Release* avec le tag `v1.3.0`, et joins `BUAKELA-NGAI.exe` et `BUAKELA-NGAI.apk` (noms exacts). Le programme Linux `BUAKELA-NGAI-linux` est construit et ajouté automatiquement par GitHub.
+1. Augmente `VERSION` dans `update.py` (par exemple `1.7.0` → `1.8.0`). Android prend le même numéro.
+2. Construis l'APK signé (clé hors du dépôt, dans `~/.buakela_keys`) : dans `android/`, `ANDROID_KEYSTORE_PATH=… ANDROID_KEYSTORE_PASSWORD=… ./gradlew assembleRelease`.
+3. Sur GitHub, crée une *Release* avec le tag `v1.8.0` et joins `BUAKELA-NGAI.apk` (nom exact).
+4. GitHub construit et ajoute tout seul :
+   - `BUAKELA-NGAI-Setup.exe` : l'installateur Windows (programme en dossier + Inno Setup, `installer/buakela.iss`) ;
+   - `BUAKELA-NGAI.exe` : une copie du même installateur, pour les anciennes versions (≤ 1.6) qui cherchent ce nom ;
+   - `BUAKELA-NGAI-linux` : le programme Linux.
+
+Pourquoi un installateur : l'ancien exe unique (PyInstaller `--onefile`) se décompressait dans le dossier Temp à chaque lancement et se remplaçait lui-même par un script caché. Kaspersky le prenait pour un virus. Ne publie plus d'exe construit à la main.
 
 Toutes les copies installées se mettent à jour au prochain démarrage, ou dans les 6 heures si l'application est déjà ouverte.
 

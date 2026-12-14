@@ -1059,6 +1059,13 @@ class App:
 
         def work():
             try:
+                if update.INSTALLED:  # l'installateur va remplacer les fichiers : le serveur de ce PC doit s'arrêter
+                    info = local_server_info()
+                    if info and isinstance(info.get("pid"), int):
+                        try:
+                            os.kill(info["pid"], signal.SIGTERM)
+                        except OSError:
+                            pass
                 update.install(m["url"], m["tag"])
                 self.root.after(0, self.root.destroy)
             except OSError as e:

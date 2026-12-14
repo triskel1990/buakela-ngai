@@ -90,3 +90,52 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" dist/BUAKELA-NGAI-linux --clobber
+
+  # Windows : programme en dossier (--onedir) + installateur Inno Setup, construits ici et non plus à la main.
+  # L'ancien exe unique (--onefile) se décompressait dans Temp à chaque lancement : Kaspersky le prenait pour un virus.
+  windows-installer:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install aioquic cryptography pillow pystray pyinstaller
+      - name: Version (update.py)
+        shell: bash
+        run: echo "APP_VERSION=$(python -c 'import update; print(update.VERSION)')" >> "$GITHUB_ENV"
+      - name: Construire le programme (dossier)
+        run: >
+          python -m PyInstaller --noconfirm --onedir --windowed --name "BUAKELA NGAI"
+          --icon assets/logo.ico --add-data "assets;assets" --hidden-import pystray._win32
+          --collect-binaries aioquic --collect-binaries pylsqpack --noupx transfert.py
+      - name: Vérifier que le programme démarre (ping du serveur)
+        shell: bash
+        run: |
+          "dist/BUAKELA NGAI/BUAKELA NGAI.exe" --server 5099 --no-tunnel &
+          sleep 8
+          python -c "import transfert, sys; i = transfert.server_info('127.0.0.1', 5099); print(i); sys.exit(0 if i and i.get('v') == '${APP_VERSION}' else 1)"
+          taskkill //f //im "BUAKELA NGAI.exe" || true
+      - name: Installer Inno Setup si absent
+        shell: bash
+        run: command -v iscc || ls "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress
+      - name: Construire l'installateur
+        shell: bash
+        run: |
+          ISCC="$(command -v iscc || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")"
+          "$ISCC" "//DAppVersion=${APP_VERSION}" installer/buakela.iss
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/BUAKELA-NGAI-Setup.exe
+      - name: Ajouter à la Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # BUAKELA-NGAI.exe = le même installateur : les anciennes versions (exe unique) le téléchargent et le lancent
+          cp dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe
+          gh release upload "${{ github.event.release.tag_name }}" dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe --clobber

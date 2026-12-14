@@ -1,4 +1,7 @@
-"""Mise à jour automatique : compare VERSION à la dernière release GitHub et remplace l'exe."""
+"""Mise à jour automatique : compare VERSION à la dernière release GitHub et installe la nouvelle version.
+
+Windows (version installée) : on télécharge l'installateur officiel et on le lance en silencieux. Plus d'exe qui se
+remplace lui-même par un script caché : c'est ce genre de comportement que les antivirus (Kaspersky…) bloquent."""
 import json
 import os
 import shlex
@@ -8,12 +11,27 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 REPO = "triskel1990/buakela-ngai"  # "compte/depot" GitHub ; vide = mises à jour désactivées
 TRUSTED_PREFIX = f"https://github.com/{REPO}/releases/download/"
 # Nom du fichier dans la Release. Volontairement différent de celui de la v1.1.0 : l'installateur de la v1.1.0
 # ne remplace pas bien l'exe, il ne doit donc jamais trouver de mise à jour (installer la v1.2.0 à la main une fois).
-ASSETS = ("BUAKELA-NGAI.exe",) if sys.platform == "win32" else ("BUAKELA-NGAI-linux",)
+SETUP_ASSET = "BUAKELA-NGAI-Setup.exe"  # installateur Windows (Inno Setup), construit par GitHub Actions
+
+
+def _installed():
+    """Version Windows installée (dossier, PyInstaller --onedir) et non l'ancien exe unique qui se décompressait
+    dans le dossier Temp à chaque lancement."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
+    base = os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.normcase(os.path.abspath(getattr(sys, "_MEIPASS", ""))).startswith(base)
+
+
+INSTALLED = _installed()
+# Les anciennes versions (exe unique) cherchent « BUAKELA-NGAI.exe » : la Release y met aussi l'installateur,
+# qu'elles lancent à la place de l'ancien exe -> passage à la version installée.
+ASSETS = (SETUP_ASSET,) if INSTALLED else ("BUAKELA-NGAI.exe",) if sys.platform == "win32" else ("BUAKELA-NGAI-linux",)
 ATTEMPT_FILE = os.path.join(os.path.expanduser("~"), ".buakela_ngai_update.json")
 RETRY_SAME_AFTER = 6 * 3600  # une version déjà tentée n'est pas retéléchargée avant 6 h (pas de boucle)
 API = "https://api.github.com/repos/{}/releases/latest"
@@ -67,6 +85,9 @@ def install(url, tag=""):
     if not str(url).startswith(TRUSTED_PREFIX):  # seule source acceptée : les Releases officielles, en https
         raise OSError("adresse de mise à jour refusée")
     _remember_try(tag)
+    if INSTALLED:
+        _install_setup(url, tag)
+        return
     exe = sys.executable
     new = exe + ".new"
     with urllib.request.urlopen(url, timeout=60) as r, open(new, "wb") as f:
@@ -99,6 +120,26 @@ del "%~f0"
 """)
     subprocess.Popen(["cmd", "/c", bat], creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
                      close_fds=True)
+
+
+def _download_program(url, dest):
+    with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        while chunk := r.read(1 << 20):
+            f.write(chunk)
+    with open(dest, "rb") as f:
+        if not f.read(2) == b"MZ" or os.path.getsize(dest) < 1_000_000:  # pas un programme : on n'installe rien
+            os.remove(dest)
+            raise OSError("fichier de mise à jour invalide")
+
+
+def _install_setup(url, tag):
+    """Windows installé : l'installateur officiel ferme l'app (fenêtre + serveur de ce dossier), remplace les fichiers
+    et relance l'app. L'appelant doit quitter juste après."""
+    safe_tag = "".join(c for c in str(tag) if c.isalnum() or c in ".-") or "maj"
+    setup = os.path.join(tempfile.gettempdir(), f"BUAKELA-NGAI-Setup-{safe_tag}.exe")
+    _download_program(url, setup)
+    subprocess.Popen([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS",
+                      "/FORCECLOSEAPPLICATIONS"], creationflags=subprocess.DETACHED_PROCESS, close_fds=True)
 
 
 def _install_linux(exe, new):
