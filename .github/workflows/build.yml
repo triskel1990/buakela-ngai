@@ -150,3 +150,45 @@ jobs:
           # BUAKELA-NGAI.exe = le même installateur : les anciennes versions (exe unique) le téléchargent et le lancent
           cp dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe
           gh release upload "$TAG" dist/BUAKELA-NGAI-Setup.exe dist/BUAKELA-NGAI.exe --clobber
+
+  # APK signé avec la vraie clé (secrets du dépôt), ajouté à la Release : plus besoin de Java ni d'Android sur le PC.
+  # Secrets à créer une fois : ANDROID_KEYSTORE_B64 (le .jks en base64) et ANDROID_KEYSTORE_PASSWORD
+  # (+ ANDROID_KEY_ALIAS et ANDROID_KEY_PASSWORD seulement s'ils diffèrent de « buakela » / du mot de passe).
+  android-release:
+    needs: android
+    if: github.event_name == 'release' || inputs.release_tag != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: APK signé
+        working-directory: android
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEY_B64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secrets ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASSWORD absents : pas d'APK signé"; exit 1
+          fi
+          [ -n "$ANDROID_KEY_ALIAS" ] || unset ANDROID_KEY_ALIAS
+          [ -n "$ANDROID_KEY_PASSWORD" ] || unset ANDROID_KEY_PASSWORD
+          echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          chmod +x gradlew && ./gradlew --no-daemon assembleRelease
+          APK=app/build/outputs/apk/release/app-release.apk
+          # jamais d'APK signé avec la clé de test : les téléphones refuseraient la mise à jour
+          SIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          "$SIGNER" verify --print-certs "$APK" | tee certs.txt
+          grep -q "CN=The King 3" certs.txt || { echo "::error::APK pas signé avec la clé The King 3"; exit 1; }
+          cp "$APK" "$GITHUB_WORKSPACE/BUAKELA-NGAI.apk"
+          rm -f "$RUNNER_TEMP/release.jks"
+      - name: Ajouter à la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$TAG" BUAKELA-NGAI.apk --clobber
