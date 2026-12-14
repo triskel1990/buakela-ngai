@@ -572,6 +572,15 @@ class Client:
         self.signals[offer["id"]] = q
         threading.Thread(target=self._recv_flow, args=(offer, save_path, q), daemon=True).start()
 
+    def stop_receiving(self, save_path):
+        """Arrête la réception vers ce fichier (bouton ✕) : la boucle le voit en moins d'une seconde."""
+        d = self.receiving.pop(save_path, None)
+        if d is not None:
+            try:
+                d.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def _recv_flow(self, offer, save_path, q):
         """Annonce nos adresses directes ; l'expéditeur répond "p2p" (direct) ou "relay" (serveur)."""
         old = self.receiving.get(save_path)
@@ -976,11 +985,14 @@ def register_startup(name="BUAKELA NGAI", args=("--server",)):
 if __name__ == "__main__":
     if "--server" in sys.argv:
         port = next((int(a) for a in sys.argv[1:] if a.isdigit()), PORT)  # ordre des options libre
+        try:
+            r = Relay(port, "127.0.0.1")
+        except OSError:  # un serveur tourne déjà (lancé par Windows ou par la fenêtre) : on s'arrête sans message
+            sys.exit(0)  # (et sans vider le journal du serveur qui tourne)
         log = _server_log()
         sys.excepthook = lambda *e: log("ERREUR :", "".join(__import__("traceback").format_exception(*e)))
         threading.excepthook = lambda a: log("ERREUR (thread) :", "".join(
             __import__("traceback").format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
-        r = Relay(port, "127.0.0.1")  # échoue si un serveur tourne déjà : une seule instance
         log(f"Relais en écoute sur le port {r.port}")
         if "--no-tunnel" not in sys.argv:
             threading.Thread(target=run_tunnel, args=(port, log), daemon=True).start()

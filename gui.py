@@ -934,7 +934,7 @@ class App:
                 continue
             size = e.get("size") or 0
             pct = 100 * os.path.getsize(part) / size if size else 0
-            self.add_row("r:" + fid, f"← {e.get('from', '?')} : {e.get('name', '?')} ({human(size)})")
+            self.add_row("r:" + fid, f"← {e.get('from', '?')} : {e.get('name', '?')} ({human(size)})", cancel=True)
             self.set_row("r:" + fid, pct, f"En pause à {pct:.0f} % — reprendra tout seul quand "
                                           f"{e.get('from', 'l’expéditeur')} sera en ligne")
             self.active.discard("r:" + fid)
@@ -1003,10 +1003,46 @@ class App:
             self.job_of.pop(oid, None)
 
     def cancel_job(self, fid):
+        if fid.startswith("r:"):
+            self.cancel_reception(fid[2:])
+            return
         if fid in self.jobs:
             self.drop_job(fid)
             self.active.discard(fid)
             self.set_row(fid, None, "annulé", "err")
+
+    def cancel_reception(self, fid):
+        """✕ sur une réception : arrêtée, morceau déjà reçu effacé, et elle ne revient plus (même après redémarrage)."""
+        e = self.inbox.get(fid) or {}
+        if not messagebox.askyesno(APP, f"Supprimer « {e.get('name', 'ce fichier')} » ?\n\n"
+                                        "La partie déjà reçue sera effacée et l'envoi ne reprendra plus."):
+            return
+        path = e.get("path")
+        if path and self.client:
+            self.client.stop_receiving(path)
+        for oid, k in list(self.recv_key.items()):  # envoi en cours : l'expéditeur est prévenu et l'oublie
+            if k == "r:" + fid:
+                if self.client and e.get("from"):
+                    try:
+                        self.client.decline(oid, e["from"])
+                    except OSError:
+                        pass
+                self.recv_key.pop(oid, None)
+        self.inbox[fid] = {"cancelled": True, "from": e.get("from")}
+        store.save(store.INBOX, self.inbox)
+        if path:
+            self.root.after(1500, lambda: self.remove_part(path))  # la réception s'arrête en moins d'une seconde
+        row = self.rows.pop("r:" + fid, None)
+        self.active.discard("r:" + fid)
+        if row:
+            row[0].master.destroy()
+
+    @staticmethod
+    def remove_part(path):
+        try:
+            os.remove(path + ".part")
+        except OSError:
+            pass
 
     def incoming(self, m):
         name = safe_file_name(m.get("name", "fichier"))  # nom venant du réseau : jamais de chemin ni de caractère caché
@@ -1015,11 +1051,14 @@ class App:
             return
         fid = m.get("fid") if isinstance(m.get("fid"), str) and ID_RE.fullmatch(m["fid"]) else None
         entry = self.inbox.get(fid) if fid else None
+        if entry and entry.get("cancelled"):  # réception supprimée avec ✕ : on ne la reprend jamais
+            self.client.decline(m["id"], m["from"])
+            return
         if entry and entry.get("size") == size and os.path.exists(entry["path"] + ".part"):
             # l'identifiant secret suffit : le pseudo de l'expéditeur peut changer (« Mon phone (2) »)
             # même fichier (identifiant secret), déjà accepté : reprise sans redemander, même des jours après
             self.recv_key[m["id"]] = "r:" + fid  # on continue sur la même ligne, pas une nouvelle en bas
-            self.add_row("r:" + fid, f"← {m['from']} : {name} ({human(size)})")
+            self.add_row("r:" + fid, f"← {m['from']} : {name} ({human(size)})", cancel=True)
             self.set_row("r:" + fid, None, "reprise…")
             try:
                 self.client.accept(dict(m, name=name, size=size), entry["path"])
@@ -1081,7 +1120,7 @@ class App:
     def accept_into(self, m, name, size, fid, save):
         rkey = "r:" + fid if fid else m["id"]
         self.recv_key[m["id"]] = rkey
-        self.add_row(rkey, f"← {m['from']} : {name} ({human(size)})")
+        self.add_row(rkey, f"← {m['from']} : {name} ({human(size)})", cancel=bool(fid))
         if fid:
             self.inbox[fid] = {"from": m["from"], "path": save, "name": name, "size": size}
             store.save(store.INBOX, self.inbox)
