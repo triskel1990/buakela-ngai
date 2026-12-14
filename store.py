@@ -6,6 +6,7 @@ from pathlib import Path
 
 OUTBOX = Path.home() / ".buakela_ngai_outbox.json"  # fid -> {to, path, name, size}
 INBOX = Path.home() / ".buakela_ngai_inbox.json"    # fid -> {from, path, name, size}
+AVATARS = Path.home() / ".buakela_ngai_avatars.json"  # pseudo -> photo de profil (PNG base64), gardée hors ligne
 
 
 def load(path):

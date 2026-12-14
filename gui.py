@@ -289,6 +289,9 @@ class App:
         self.jobs = store.load(store.OUTBOX)   # fid -> envoi à terminer (survit à la fermeture)
         self.inbox = store.load(store.INBOX)   # fid -> réception à reprendre (chemin du .part)
         self.oid_of, self.job_of = {}, {}      # fid <-> id de l'essai en cours
+        self.awaiting = set()                  # essais d'envoi pas encore acceptés (à relancer si l'autre disparaît)
+        self.recv_key = {}                     # id de l'essai reçu -> ligne (une seule ligne par fichier, même après reprise)
+        self.avatar_b64 = store.load(store.AVATARS)  # photos des gens, gardées même quand ils sont hors ligne
         self.rates = {}                        # ligne -> (heure, octets, texte vitesse)
         self.resume = {}    # (expéditeur, nom, taille) -> chemin d'enregistrement
         self.resume_at = {}  # même clé -> heure de l'acceptation (reprise sans question limitée dans le temps)
@@ -304,7 +307,12 @@ class App:
         self.tray_hint = False
         self.target = None   # (hôte, port) du serveur auquel on est connecté
         self.build()
-        self.load_jobs()  # envois pas finis la dernière fois : en pause, ils repartiront tout seuls
+        for who, b64 in list(self.avatar_b64.items()):
+            img = photo_from_b64(b64, 40) if isinstance(b64, str) else None
+            if img:
+                self.photos[who] = img
+        self.load_jobs()
+        self.load_inbox()  # envois pas finis la dernière fois : en pause, ils repartiront tout seuls
         self.start_tray()
         self.start_relay()
         self.connect()
@@ -519,6 +527,9 @@ class App:
             img = photo_from_b64(m.get("avatar"), 40) if isinstance(m.get("avatar"), str) else None
             if img:
                 self.photos[m["nick"]] = img
+                if self.avatar_b64.get(m["nick"]) != m["avatar"]:
+                    self.avatar_b64[m["nick"]] = m["avatar"]
+                    store.save(store.AVATARS, self.avatar_b64)
                 self.refresh_users()
         elif t in ("show", "tray_open"):
             self.show_window()
@@ -527,6 +538,10 @@ class App:
         elif t == "users":
             me = self.client.nick if self.client else None
             self.names = [n for n in m["list"] if n != me]
+            for oid in list(self.awaiting):  # offre envoyée à quelqu'un qui est parti : elle est perdue, on la refera
+                fid = self.job_of.get(oid)
+                if fid in self.jobs and self.jobs[fid]["to"] not in self.names:
+                    self.job_stopped(oid, f"{self.jobs[fid]['to']} n'est pas en ligne")
             self.refresh_users()
             self.resume_jobs()  # quelqu'un revient en ligne : ses envois en pause repartent
         elif t == "chat":
@@ -552,9 +567,12 @@ class App:
                 self.drop_job(fid)
             self.active.discard(fid or m["id"])
             self.set_row(fid or m["id"], None, f"refusé par {m['from']}", "err")
+        elif t == "accept":
+            self.awaiting.discard(m.get("id"))
         elif t == "gone":
-            self.set_row(m["id"], None, f"{m['who']} n'est pas connecté — nouvel essai…")
-            self.retry_later(m["id"])
+            # l'offre n'a pas pu arriver, ou le destinataire est parti avant d'accepter : pause, puis nouvel envoi
+            # dès qu'il revient (avant, l'envoi restait « en attente d'acceptation » pour toujours)
+            self.job_stopped(m["id"], f"{m.get('who', '?')} n'est pas en ligne")
         elif t == "progress":
             self.progress(m)
         elif t == "retarget":
@@ -563,8 +581,9 @@ class App:
         elif t == "update":
             self.apply_update(m)
         elif t == "disconnected":
-            self.names = []
-            self.photos = {n: p for n, p in self.photos.items() if n == self.my_nick}
+            self.names = []  # les photos restent : on ne perd plus les profils à chaque coupure
+            for oid in list(self.awaiting):  # offres en attente : mortes avec la connexion, refaites à la reconnexion
+                self.job_stopped(oid, "connexion perdue")
             self.refresh_users()
             self.set_status("Déconnecté — reconnexion…", "err")
             self.client = None
@@ -597,7 +616,8 @@ class App:
         f = self.friends()
         only_friends = self.cfg.get("view", "friends") == "friends" and bool(f)
         q = self.search.get().strip().lower()
-        return [n for n in self.names
+        offline = [n for n in f if n not in self.names]  # les amis restent dans la liste, même hors ligne
+        return [n for n in self.names + offline
                 if (not only_friends or n in f or self.unread.get(n) or n == self.current)
                 and (not q or q in n.lower())]
 
@@ -630,9 +650,10 @@ class App:
             tk.Frame(row, bg=C["accent"] if sel else bg, width=3).pack(side="left", fill="y", padx=(0, 8))
             cv = tk.Canvas(row, width=40, height=40, bg=bg, highlightthickness=0)
             cv.pack(side="left")
-            draw_avatar(cv, n, self.photos.get(n), 40, online=True, bg="card" if sel else "panel")
+            on = n in self.names
+            draw_avatar(cv, n, self.photos.get(n), 40, online=on, bg="card" if sel else "panel")
             u = self.unread.get(n, 0)
-            name = tk.Label(row, text=n, bg=bg, fg=C["text"], font=(FONT, 10, "bold" if u else "normal"), anchor="w")
+            name = tk.Label(row, text=n if on else f"{n} (hors ligne)", bg=bg, fg=C["text"] if on else C["muted"], font=(FONT, 10, "bold" if u else "normal"), anchor="w")
             star = tk.Label(row, text="★" if n in f else "☆", bg=bg, fg=C["accent"] if n in f else C["muted"],
                             font=(FONT, 13), cursor="hand2")
             star.pack(side="right")
@@ -843,7 +864,8 @@ class App:
 
     def progress(self, m):
         oid = m["id"]
-        key = self.job_of.get(oid, oid)  # envoi : la ligne suit le fichier (fid), pas l'essai
+        self.awaiting.discard(oid)
+        key = self.job_of.get(oid) or self.recv_key.get(oid, oid)  # la ligne suit le fichier (fid), pas l'essai
         pct = 100 * m["done"] / m["total"] if m["total"] else 100
         if m["state"] == "run":
             self.active.add(key)
@@ -869,9 +891,22 @@ class App:
             self.add_row(fid, f"→ {job['to']} : {job['name']} ({human(job['size'])})", cancel=True)
             self.pause_row(fid, f"en attente de {job['to']}")
 
+    def load_inbox(self):
+        """Réceptions pas finies la dernière fois : visibles tout de suite, elles reprendront toutes seules."""
+        for fid, e in list(self.inbox.items()):
+            part = str(e.get("path", "")) + ".part"
+            if not os.path.exists(part):
+                continue
+            size = e.get("size") or 0
+            pct = 100 * os.path.getsize(part) / size if size else 0
+            self.add_row("r:" + fid, f"← {e.get('from', '?')} : {e.get('name', '?')} ({human(size)})")
+            self.set_row("r:" + fid, pct, f"En pause à {pct:.0f} % — reprendra tout seul quand "
+                                          f"{e.get('from', 'l’expéditeur')} sera en ligne")
+            self.active.discard("r:" + fid)
+
     def send(self):
-        if not self.client or self.current not in self.names:
-            messagebox.showinfo(APP, "Choisissez d'abord une personne connectée.")
+        if not self.current:
+            messagebox.showinfo(APP, "Choisissez d'abord une personne.")
             return
         to = self.current
         path = filedialog.askopenfilename(title=f"Fichier à envoyer à {to}")
@@ -901,6 +936,7 @@ class App:
             self.pause_row(fid, "connexion perdue")
             return
         self.oid_of[fid], self.job_of[oid] = oid, fid
+        self.awaiting.add(oid)
         self.set_row(fid, None, "en attente d'acceptation…")
 
     def pause_row(self, fid, why):
@@ -909,6 +945,7 @@ class App:
 
     def job_stopped(self, oid, why):
         """Coupure ou absence : pause, puis nouvel essai (tout de suite si l'autre est toujours là)."""
+        self.awaiting.discard(oid)
         fid = self.job_of.pop(oid, None)
         if fid is None:
             return False
@@ -946,7 +983,9 @@ class App:
         if entry and entry.get("size") == size and os.path.exists(entry["path"] + ".part"):
             # l'identifiant secret suffit : le pseudo de l'expéditeur peut changer (« Mon phone (2) »)
             # même fichier (identifiant secret), déjà accepté : reprise sans redemander, même des jours après
-            self.add_row(m["id"], f"← {m['from']} : {name} ({human(size)}) — reprise")
+            self.recv_key[m["id"]] = "r:" + fid  # on continue sur la même ligne, pas une nouvelle en bas
+            self.add_row("r:" + fid, f"← {m['from']} : {name} ({human(size)})")
+            self.set_row("r:" + fid, None, "reprise…")
             try:
                 self.client.accept(dict(m, name=name, size=size), entry["path"])
             except OSError as e:
@@ -986,7 +1025,9 @@ class App:
             if self.client:
                 self.client.decline(m["id"], m["from"])
             return
-        self.add_row(m["id"], f"← {m['from']} : {name} ({human(size)})")
+        rkey = "r:" + fid if fid else m["id"]
+        self.recv_key[m["id"]] = rkey
+        self.add_row(rkey, f"← {m['from']} : {name} ({human(size)})")
         self.resume[key] = save
         self.resume_at[key] = time.monotonic()
         if fid:

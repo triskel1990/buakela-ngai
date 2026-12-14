@@ -144,6 +144,7 @@ class Relay:
         self.lock = threading.Lock()
         self.users = {}       # pseudo -> (socket, verrou d'écriture)
         self.offers = {}      # id -> (expéditeur, destinataire)
+        self.accepted = set()  # offres acceptées : leur coupure est gérée par le transfert lui-même
         self.waiting = {}     # id -> (rôle, socket, Event)
         self.avatars = {}     # pseudo -> photo de profil (PNG base64)
         self.devs = {}        # pseudo -> identifiant secret de l'appareil (reconnexion = même personne)
@@ -229,13 +230,12 @@ class Relay:
         dev = dev if isinstance(dev, str) and ID_RE.fullmatch(dev) else None
         set_send_timeout(conn, SEND_TIMEOUT)
         wlock = threading.Lock()
-        stale = None
+        stale, dropped = None, []
         with self.lock:
             if dev and base in self.users and self.devs.get(base) == dev:
                 # le même appareil revient (réseau coupé) avant que l'ancienne liaison soit morte : il reprend sa place
                 stale = self.users.pop(base)[0]
-                for k in [k for k, (a, b) in self.offers.items() if base in (a, b)]:
-                    self.offers.pop(k, None)
+                dropped = self._drop_offers(base)
             nick, n = base, 2
             while nick in self.users:
                 nick, n = f"{base} ({n})", n + 1
@@ -246,6 +246,7 @@ class Relay:
                 stale.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        self._tell_gone(dropped)
         try:
             send_json(conn, {"t": "welcome", "nick": nick}, wlock)
             threading.Thread(target=self._pinger, args=(conn, wlock), daemon=True).start()
@@ -266,17 +267,35 @@ class Relay:
         except (OSError, ValueError):
             pass
         finally:
+            dropped = []
             with self.lock:
                 mine = self.users.get(nick, (None,))[0] is conn  # sinon : place déjà reprise par la reconnexion
                 if mine:
                     self.users.pop(nick, None)
                     self.avatars.pop(nick, None)
                     self.devs.pop(nick, None)
-                    for k in [k for k, (a, b) in self.offers.items() if nick in (a, b)]:
-                        self.offers.pop(k, None)
+                    dropped = self._drop_offers(nick)
             conn.close()
             if mine:
                 self._broadcast_users()
+                self._tell_gone(dropped)
+
+    def _drop_offers(self, nick):
+        """Offres où nick est l'un des deux (appelé avec le verrou) -> [(id, celui qui reste, nick)]."""
+        out = []
+        for k, (a, b) in list(self.offers.items()):
+            if nick in (a, b):
+                self.offers.pop(k, None)
+                if k not in self.accepted:
+                    out.append((k, b if a == nick else a, nick))
+                self.accepted.discard(k)
+        return out
+
+    def _tell_gone(self, dropped):
+        """Sans ce message, l'expéditeur restait « en attente d'acceptation » pour toujours et ne renvoyait
+        jamais l'offre quand le destinataire revenait."""
+        for oid, other, who in dropped:
+            self._send_to(other, {"t": "gone", "id": oid, "who": who})
 
     def _pinger(self, conn, wlock):
         """Le serveur relance chaque client : un téléphone en veille est réveillé par le message et répond."""
@@ -331,7 +350,9 @@ class Relay:
                     pass
                 else:
                     if len(self.offers) >= MAX_OFFERS:
-                        self.offers.pop(next(iter(self.offers)))
+                        old = next(iter(self.offers))
+                        self.offers.pop(old)
+                        self.accepted.discard(old)
                     self.offers[oid] = (nick, to)
         else:
             with self.lock:
@@ -341,6 +362,10 @@ class Relay:
         if t in ("decline", "cancel"):
             with self.lock:
                 self.offers.pop(oid, None)
+                self.accepted.discard(oid)
+        elif t == "accept":
+            with self.lock:
+                self.accepted.add(oid)
         fwd = dict(msg, **{"from": nick})
         if not self._send_to(to, fwd):
             self._send_to(nick, {"t": "gone", "id": oid, "who": to})
@@ -358,6 +383,7 @@ class Relay:
                 self.waiting[oid] = (role, conn, ev)
             else:
                 self.offers.pop(oid, None)
+                self.accepted.discard(oid)
         if other is None:
             if not ev.wait(PAIR_TIMEOUT):
                 with self.lock:

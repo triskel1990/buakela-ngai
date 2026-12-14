@@ -59,6 +59,22 @@ p3.close(); p2.close()
 wait(qb, lambda m: m["t"] == "users" and "Phone" not in m["list"] and "Phone (2)" not in m["list"])
 print("reconnexion du même appareil : reprend sa place, pas de doublon : OK")
 
+# offre en attente, le destinataire s'en va avant d'accepter : l'expéditeur est prévenu (« gone »)
+# (avant : l'envoi restait « en attente d'acceptation » pour toujours et n'était jamais renvoyé)
+qc = queue.Queue()
+c = Client("127.0.0.1", relay.port, "Carl", qc.put)
+wait(qa, lambda m: m["t"] == "users" and "Carl" in m["list"])
+tmp_offer = tempfile.NamedTemporaryFile(delete=False)
+tmp_offer.write(b"x" * 1000); tmp_offer.close()
+oid_wait = a.offer("Carl", tmp_offer.name)
+wait(qc, lambda m: m["t"] == "offer" and m["id"] == oid_wait)
+c.close()
+g = wait(qa, lambda m: m["t"] == "gone" and m.get("id") == oid_wait, 10)
+assert g["who"] == "Carl", g
+assert oid_wait not in relay.offers and oid_wait not in relay.accepted
+os.unlink(tmp_offer.name)
+print("destinataire parti avant d'accepter : l'expéditeur est prévenu : OK")
+
 # messagerie : aller, retour, destinataire absent
 a.chat("Bob", "salut Bob 👋")
 m = wait(qb, lambda m: m["t"] == "chat")

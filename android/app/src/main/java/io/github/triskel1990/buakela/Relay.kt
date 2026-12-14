@@ -52,6 +52,7 @@ class Relay(port: Int = 0) {
     private val lock = Any()
     private val users = HashMap<String, User>()
     private val offers = LinkedHashMap<String, Pair<String, String>>()  // id -> (expéditeur, destinataire)
+    private val accepted = HashSet<String>()  // offres acceptées : leur coupure est gérée par le transfert lui-même
     private val waiting = HashMap<String, Waiting>()
     private val avatars = HashMap<String, String>()
     private val devs = HashMap<String, String?>()
@@ -108,12 +109,13 @@ class Relay(port: Int = 0) {
         val out = try { c.getOutputStream() } catch (e: IOException) { return }
         val wl = Any()
         var stale: Socket? = null
+        var dropped: List<Triple<String, String, String>> = emptyList()
         val nick: String
         synchronized(lock) {
             if (dev != null && users.containsKey(base) && devs[base] == dev) {
                 // le même appareil revient (réseau coupé) avant que l'ancienne liaison soit morte : il reprend sa place
                 stale = users.remove(base)!!.sock
-                offers.entries.removeIf { it.value.first == base || it.value.second == base }
+                dropped = dropOffers(base)
             }
             var n = base
             var k = 2
@@ -123,6 +125,7 @@ class Relay(port: Int = 0) {
             devs[nick] = dev
         }
         stale?.let { s -> runCatching { s.shutdownInput() }; runCatching { s.close() } }
+        tellGone(dropped)
         try {
             sendJson(out, wl, JSONObject().put("t", "welcome").put("nick", nick))
             Thread({ pinger(c, out, wl) }, "relais-relance").apply { isDaemon = true }.start()
@@ -142,17 +145,38 @@ class Relay(port: Int = 0) {
             }
         } catch (_: Exception) {
         } finally {
+            var gone: List<Triple<String, String, String>> = emptyList()
             val mine = synchronized(lock) {
                 (users[nick]?.sock === c).also {
                     if (it) {
                         users.remove(nick); avatars.remove(nick); devs.remove(nick)
-                        offers.entries.removeIf { e -> e.value.first == nick || e.value.second == nick }
+                        gone = dropOffers(nick)
                     }
                 }
             }
             runCatching { c.close() }
-            if (mine) broadcastUsers()
+            if (mine) { broadcastUsers(); tellGone(gone) }
         }
+    }
+
+    /** Offres où nick est l'un des deux (appelé avec le verrou) -> (id, celui qui reste, nick). */
+    private fun dropOffers(nick: String): List<Triple<String, String, String>> {
+        val out = ArrayList<Triple<String, String, String>>()
+        val it = offers.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            val (a, b) = e.value
+            if (a == nick || b == nick) {
+                if (e.key !in accepted) out.add(Triple(e.key, if (a == nick) b else a, nick))
+                accepted.remove(e.key); it.remove()
+            }
+        }
+        return out
+    }
+
+    /** Sans ce message, l'expéditeur restait « en attente d'acceptation » et ne renvoyait jamais l'offre. */
+    private fun tellGone(dropped: List<Triple<String, String, String>>) {
+        for ((oid, other, who) in dropped) sendTo(other, JSONObject().put("t", "gone").put("id", oid).put("who", who))
     }
 
     /** Le serveur relance chaque client : un téléphone en veille est réveillé par le message et répond. */
@@ -214,7 +238,7 @@ class Relay(port: Int = 0) {
             m = JSONObject(msg.toString()).put("name", safeFileName(msg.optString("name")))
             synchronized(lock) {
                 if (users.containsKey(to)) {  // personne à prévenir : pas de tuyau ouvert pour rien
-                    if (offers.size >= MAX_OFFERS) offers.remove(offers.keys.first())
+                    if (offers.size >= MAX_OFFERS) offers.keys.first().let { offers.remove(it); accepted.remove(it) }
                     offers[oid] = nick to to
                 }
             }
@@ -222,7 +246,8 @@ class Relay(port: Int = 0) {
             val pair = synchronized(lock) { offers[oid] } ?: return
             if (nick != pair.first && nick != pair.second) return
         }
-        if (t == "decline" || t == "cancel") synchronized(lock) { offers.remove(oid) }
+        if (t == "decline" || t == "cancel") synchronized(lock) { offers.remove(oid); accepted.remove(oid) }
+        else if (t == "accept") synchronized(lock) { accepted.add(oid) }
         val fwd = JSONObject(m.toString()).put("from", nick)
         if (!sendTo(to, fwd)) sendTo(nick, JSONObject().put("t", "gone").put("id", oid).put("who", to))
     }
@@ -237,7 +262,7 @@ class Relay(port: Int = 0) {
             if (!offers.containsKey(oid) || role !in setOf("send", "recv")) { runCatching { c.close() }; return }
             other = waiting.remove(oid)
             if (other == null) mine = Waiting(role, c, inp, CountDownLatch(1)).also { waiting[oid] = it }
-            else offers.remove(oid)
+            else { offers.remove(oid); accepted.remove(oid) }
         }
         val o = other
         if (o == null) {
